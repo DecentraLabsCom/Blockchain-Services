@@ -25,8 +25,14 @@ class LabAdminGatewayCredentialServiceTest {
         assertThat(service.gatewayIdForToken(" ")).isEmpty();
         assertThat(service.gatewayIdForToken("unknown")).isEmpty();
         List<LabAdminGatewayCredentialService.ConfiguredGateway> configured = service.configuredGateways();
-        assertThat(configured).extracting(LabAdminGatewayCredentialService.ConfiguredGateway::gatewayId)
-            .containsExactly("a.lite.example.edu", "b.lite.example.edu");
+        assertThat(configured).containsExactly(
+            new LabAdminGatewayCredentialService.ConfiguredGateway(
+                "a.lite.example.edu", "https://a.lite.example.edu"
+            ),
+            new LabAdminGatewayCredentialService.ConfiguredGateway(
+                "b.lite.example.edu", "https://b.lite.example.edu/"
+            )
+        );
         assertThat(configured.toString()).doesNotContain("secret-a", "secret-b");
     }
 
