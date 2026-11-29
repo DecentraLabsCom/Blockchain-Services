@@ -9,6 +9,7 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.lenient;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -391,6 +392,86 @@ class IntentAuthorizationServiceTest {
         IntentAuthorizationStatusResponse status = service.getStatus(session.getSessionId());
         assertThat(status.getStatus()).isEqualTo("FAILED_TERMINAL");
         assertThat(status.getError()).isEqualTo("invalid_intent");
+    }
+
+    @Test
+    void createSessionFailsClosedWhenDurableSessionCreationIsUnavailable() {
+        when(webauthnCredentialService.getCredentials("user@example.edu"))
+            .thenReturn(List.of(credential("cred-1", true, 100L)));
+        doThrow(new IntentAuthorizationSessionPersistenceException("database offline"))
+            .when(sessionPersistence).create(any(IntentAuthorizationService.AuthorizationSession.class));
+
+        assertThatThrownBy(() -> service.createSession(validAuthorizationRequest()))
+            .isInstanceOf(ResponseStatusException.class)
+            .satisfies(error -> assertThat(((ResponseStatusException) error).getStatusCode())
+                .isEqualTo(HttpStatus.SERVICE_UNAVAILABLE))
+            .hasMessageContaining("intent_authorization_persistence_unavailable");
+        verify(sessionPersistence).create(any(IntentAuthorizationService.AuthorizationSession.class));
+    }
+
+    @Test
+    void rejectedIntentAckIsStoredAsTerminalAndNeverQueuedForExecution() {
+        when(webauthnCredentialService.getCredentials("user@example.edu"))
+            .thenReturn(List.of(credential("cred-1", true, 100L)));
+        IntentAckResponse rejected = new IntentAckResponse();
+        rejected.setRequestId("request-123");
+        rejected.setStatus("rejected");
+        rejected.setReason("nonce_replay");
+        when(intentService.processIntent(any(IntentSubmission.class), anyString(), anyString())).thenReturn(rejected);
+        IntentAuthorizationService.AuthorizationSession session = service.createSession(validAuthorizationRequest());
+
+        assertThat(service.completeAuthorization(validCompleteRequest(session.getSessionId(), "cred-1")))
+            .isSameAs(rejected);
+        assertThat(service.getStatus(session.getSessionId()).getStatus()).isEqualTo("FAILED_TERMINAL");
+        assertThat(service.getStatus(session.getSessionId()).getError()).isEqualTo("nonce_replay");
+        verify(intentExecutionService, never()).processQueuedIntent(anyString());
+    }
+
+    @Test
+    void queuedExecutionFailureDoesNotUndoDurableAuthorizationSuccess() {
+        when(webauthnCredentialService.getCredentials("user@example.edu"))
+            .thenReturn(List.of(credential("cred-1", true, 100L)));
+        IntentAckResponse accepted = new IntentAckResponse();
+        accepted.setRequestId("request-123");
+        accepted.setStatus("accepted");
+        when(intentService.processIntent(any(IntentSubmission.class), anyString(), anyString())).thenReturn(accepted);
+        doThrow(new IllegalStateException("queue unavailable"))
+            .when(intentExecutionService).processQueuedIntent("request-123");
+        IntentAuthorizationService.AuthorizationSession session = service.createSession(validAuthorizationRequest());
+
+        assertThat(service.completeAuthorization(validCompleteRequest(session.getSessionId(), "cred-1")))
+            .isSameAs(accepted);
+        assertThat(service.getStatus(session.getSessionId()).getStatus()).isEqualTo("SUCCESS");
+    }
+
+    @Test
+    void completionRejectsAnExpiredSessionAndPersistsTheTerminalOutcome() {
+        when(webauthnCredentialService.getCredentials("user@example.edu"))
+            .thenReturn(List.of(credential("cred-1", true, 100L)));
+        ReflectionTestUtils.setField(service, "sessionTtlSeconds", -1L);
+        IntentAuthorizationService.AuthorizationSession session = service.createSession(validAuthorizationRequest());
+
+        assertThatThrownBy(() -> service.completeAuthorization(validCompleteRequest(session.getSessionId(), "cred-1")))
+            .isInstanceOf(ResponseStatusException.class)
+            .satisfies(error -> assertThat(((ResponseStatusException) error).getStatusCode())
+                .isEqualTo(HttpStatus.GONE));
+        assertThat(service.getStatus(session.getSessionId()).getStatus()).isEqualTo("FAILED_TERMINAL");
+        assertThat(service.getStatus(session.getSessionId()).getError()).isEqualTo("Session expired");
+        verify(intentService, never()).processIntent(any(IntentSubmission.class), anyString(), anyString());
+    }
+
+    @Test
+    void completionReturnsConflictWhenAnotherWorkerHoldsTheLease() {
+        when(webauthnCredentialService.getCredentials("user@example.edu"))
+            .thenReturn(List.of(credential("cred-1", true, 100L)));
+        IntentAuthorizationService.AuthorizationSession session = service.createSession(validAuthorizationRequest());
+        storedSessions.put(session.getSessionId(), stored(session, "PROCESSING", null, null, null));
+
+        assertThatThrownBy(() -> service.completeAuthorization(validCompleteRequest(session.getSessionId(), "cred-1")))
+            .isInstanceOf(ResponseStatusException.class)
+            .satisfies(error -> assertThat(((ResponseStatusException) error).getStatusCode())
+                .isEqualTo(HttpStatus.CONFLICT));
+        verify(intentService, never()).processIntent(any(IntentSubmission.class), anyString(), anyString());
     }
 
     @Test

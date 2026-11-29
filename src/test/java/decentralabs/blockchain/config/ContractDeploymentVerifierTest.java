@@ -10,6 +10,7 @@ import java.math.BigInteger;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
@@ -17,7 +18,22 @@ import java.util.Set;
 import java.util.HexFormat;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.springframework.core.io.ByteArrayResource;
+import org.web3j.protocol.Web3j;
+import org.web3j.protocol.core.DefaultBlockParameterName;
+import org.web3j.protocol.core.Request;
+import org.web3j.protocol.core.methods.request.Transaction;
+import org.web3j.protocol.core.methods.response.EthCall;
+import org.web3j.protocol.core.methods.response.EthChainId;
+import org.web3j.protocol.core.methods.response.EthGetCode;
+
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.when;
 
 class ContractDeploymentVerifierTest {
 
@@ -170,6 +186,137 @@ class ContractDeploymentVerifierTest {
             ));
             assertThat(actualHash).isEqualTo(deploymentManifest.abiSha256());
         }
+    }
+
+    @Test
+    @DisplayName("Startup verifier checks bytecode and reads the complete empty-facet Diamond snapshot")
+    void runVerifiesRpcSnapshotWhenDiamondHasNoFacets() throws Exception {
+        byte[] abi = "minimal test ABI".getBytes(StandardCharsets.UTF_8);
+        String code = "0x6000600055";
+        String defaultRole = "0x" + "12".repeat(32);
+        ObjectMapper mapper = new ObjectMapper();
+        ContractDeploymentVerifier.SelectorManifest selectorManifest = new ContractDeploymentVerifier.SelectorManifest(
+            1, "credit-ledger", List.of(), List.of(), List.of(), List.of()
+        );
+        byte[] selectorBytes = mapper.writeValueAsBytes(selectorManifest);
+        ContractDeploymentVerifier.DeploymentManifest deployment = new ContractDeploymentVerifier.DeploymentManifest(
+            1, "active", "testnet", BigInteger.valueOf(31337), "credit-ledger-v1", sha256(abi), sha256(selectorBytes),
+            DIAMOND, OWNER, defaultRole, Map.of(), Map.of(), List.of()
+        );
+        ByteArrayResource deploymentResource = jsonResource(mapper.writeValueAsBytes(deployment));
+        ByteArrayResource selectorResource = jsonResource(selectorBytes);
+        ByteArrayResource abiResource = new ByteArrayResource(abi);
+
+        Web3j web3j = mock(Web3j.class);
+        EthChainId chainId = new EthChainId();
+        chainId.setResult("0x7a69");
+        doReturn(request(chainId)).when(web3j).ethChainId();
+        EthGetCode codeResult = new EthGetCode();
+        codeResult.setResult(code);
+        doReturn(request(codeResult)).when(web3j).ethGetCode(eq(DIAMOND), eq(DefaultBlockParameterName.LATEST));
+        when(web3j.ethCall(any(Transaction.class), eq(DefaultBlockParameterName.LATEST)))
+            .thenAnswer(invocation -> {
+                Transaction tx = invocation.getArgument(0);
+                String callData = tx.getData().toLowerCase();
+                String value;
+                if (callData.startsWith(ContractDeploymentVerifier.selectorFor("owner()"))) {
+                    value = encodeAddress(OWNER);
+                } else if (callData.startsWith(ContractDeploymentVerifier.selectorFor("DEFAULT_ADMIN_ROLE()"))) {
+                    value = defaultRole;
+                } else if (callData.startsWith(ContractDeploymentVerifier.selectorFor("hasRole(bytes32,address)"))) {
+                    value = encodeBool(true);
+                } else if (callData.startsWith(ContractDeploymentVerifier.selectorFor("supportsInterface(bytes4)"))) {
+                    value = encodeBool(true);
+                } else if (callData.startsWith(ContractDeploymentVerifier.selectorFor("facetAddresses()"))) {
+                    value = "0x" + word(BigInteger.valueOf(32)) + word(BigInteger.ZERO);
+                } else {
+                    throw new AssertionError("Unexpected loupe request: " + callData);
+                }
+                EthCall result = new EthCall();
+                result.setResult(value);
+                return request(result);
+            });
+
+        ContractDeploymentVerifier verifier = new ContractDeploymentVerifier(
+            web3j, mapper, DIAMOND, "testnet", "credit-ledger-v1",
+            deploymentResource, selectorResource, abiResource
+        );
+
+        assertThatCode(() -> verifier.run(null)).doesNotThrowAnyException();
+    }
+
+    @Test
+    @DisplayName("Startup verifier fails closed when the configured Diamond address has no bytecode")
+    void runRejectsEmptyDiamondBytecodeBeforeMakingContractCalls() throws Exception {
+        Web3j web3j = mock(Web3j.class);
+        ObjectMapper mapper = new ObjectMapper();
+        EthChainId chainId = new EthChainId();
+        chainId.setResult("0x7a69");
+        doReturn(request(chainId)).when(web3j).ethChainId();
+        EthGetCode emptyCode = new EthGetCode();
+        emptyCode.setResult("0x");
+        doReturn(request(emptyCode)).when(web3j).ethGetCode(eq(DIAMOND), eq(DefaultBlockParameterName.LATEST));
+
+        ContractDeploymentVerifier verifier = new ContractDeploymentVerifier(
+            web3j,
+            mapper,
+            DIAMOND,
+            "sepolia",
+            "credit-ledger-v1",
+            jsonResource(mapper.writeValueAsBytes(manifest())),
+            jsonResource(mapper.writeValueAsBytes(selectorManifest())),
+            new ByteArrayResource("abi".getBytes(StandardCharsets.UTF_8))
+        );
+
+        assertThatThrownBy(() -> verifier.run(null))
+            .isInstanceOf(IllegalStateException.class).hasMessageContaining("no bytecode");
+    }
+
+    private static String sha256(byte[] value) throws Exception {
+        return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(value));
+    }
+
+    private static ByteArrayResource jsonResource(byte[] bytes) {
+        return new ByteArrayResource(bytes) {
+            @Override
+            public String getFilename() {
+                return "test.json";
+            }
+        };
+    }
+
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    private static Request<?, EthChainId> request(EthChainId value) throws IOException {
+        Request request = mock(Request.class);
+        doReturn(value).when(request).send();
+        return request;
+    }
+
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    private static Request<?, EthGetCode> request(EthGetCode value) throws IOException {
+        Request request = mock(Request.class);
+        doReturn(value).when(request).send();
+        return request;
+    }
+
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    private static Request<?, EthCall> request(EthCall value) throws IOException {
+        Request request = mock(Request.class);
+        doReturn(value).when(request).send();
+        return request;
+    }
+
+    private static String encodeAddress(String address) {
+        return "0x" + "0".repeat(24) + address.substring(2).toLowerCase();
+    }
+
+    private static String encodeBool(boolean value) {
+        return "0x" + word(value ? BigInteger.ONE : BigInteger.ZERO);
+    }
+
+    private static String word(BigInteger value) {
+        String hex = value.toString(16);
+        return "0".repeat(64 - hex.length()) + hex;
     }
 
     private static ContractDeploymentVerifier.DeploymentManifest manifest() {

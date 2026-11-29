@@ -163,6 +163,82 @@ class BlockchainBookingServiceTest {
     }
 
     @Test
+    void labIdLookupFallsBackToReservationHistoryAndReturnsTheMatchingGuacamoleBooking() throws Exception {
+        BigInteger now = getCurrentTimestamp();
+        Diamond.Reservation reservation = createMockReservation(
+            TEST_LAB_ID, TEST_WALLET, BigInteger.valueOf(500),
+            now.subtract(BigInteger.valueOf(60)), now.add(BigInteger.valueOf(600)), BigInteger.ONE
+        );
+        Diamond.Lab lab = createMockLab(
+            "https://lab.url:8443/guacamole", "guac:id:123", "https://metadata.url", BigInteger.valueOf(500)
+        );
+        byte[] indexedReservationKey = org.web3j.utils.Numeric.hexStringToByteArray(TEST_RESERVATION_KEY);
+
+        try (MockedStatic<Diamond> diamondMock = mockStatic(Diamond.class)) {
+            diamondMock.when(() -> Diamond.load(
+                anyString(), any(Web3j.class), any(ReadonlyTransactionManager.class), any(ContractGasProvider.class)
+            )).thenReturn(diamond);
+            when(diamond.reservationsOf(TEST_WALLET)).thenReturn(mockRemoteCall(BigInteger.ONE));
+            when(diamond.getActiveReservationKeyForUser(TEST_LAB_ID, TEST_WALLET))
+                .thenReturn(mockRemoteCall(new byte[32]));
+            when(diamond.reservationKeyOfUserByIndex(TEST_WALLET, BigInteger.ZERO))
+                .thenReturn(mockRemoteCall(indexedReservationKey));
+            when(diamond.getReservation(indexedReservationKey)).thenReturn(mockRemoteCall(reservation));
+            when(diamond.getProviderAuthURI(reservation.labProvider)).thenReturn(mockRemoteCall("https://auth.lab.url"));
+            when(diamond.getLab(TEST_LAB_ID)).thenReturn(mockRemoteCall(lab));
+
+            Map<String, Object> result = service.getBookingInfo(TEST_WALLET, null, TEST_LAB_ID.toString());
+
+            assertThat(result.get("reservationKey")).isEqualTo(TEST_RESERVATION_KEY);
+            assertThat(result.get("aud")).isEqualTo("https://lab.url:8443/guacamole");
+            assertThat(result.get("targetGatewayId")).isEqualTo("lab.url:8443");
+            assertThat(result.get("guacamoleConnectionId")).isEqualTo(BigInteger.valueOf(123));
+            verify(diamond).reservationKeyOfUserByIndex(TEST_WALLET, BigInteger.ZERO);
+            verify(diamond).getLab(TEST_LAB_ID);
+        }
+    }
+
+    @Test
+    void guacamolePreparationActivationAndDeletionShareTheLeaseFencedSessionIdentity() {
+        String sessionId = TEST_RESERVATION_KEY.substring(2) + "-leaseabc123";
+        BigInteger expiresAt = BigInteger.valueOf(1_800_000_000L);
+        String accessUri = "https://lab.url/guacamole";
+        var provisioned = new GuacamoleProvisioningService.ProvisioningResult(
+            sessionId, "dlabs-res-" + sessionId,
+            new GuacamoleProvisioningService.ConnectionMetadata(123, "guac:id:123", "RDP Lab", "rdp", "lab-ws-01", "3389")
+        );
+        when(guacamoleProvisioningService.provisionTemporaryUser(
+            eq("guac:id:123"), eq(sessionId), eq(expiresAt), eq(accessUri), eq(false)
+        )).thenReturn(provisioned);
+        when(guacamoleProvisioningService.provisionTemporaryUser(
+            eq("guac:id:123"), eq(sessionId), eq(expiresAt), eq(accessUri), eq(true)
+        )).thenReturn(provisioned);
+
+        Map<String, Object> booking = new java.util.HashMap<>();
+        booking.put("resourceType", "lab");
+        booking.put("accessKey", "guac:id:123");
+        booking.put("reservationKey", TEST_RESERVATION_KEY);
+        booking.put("exp", expiresAt);
+        booking.put("labURL", accessUri);
+
+        service.provisionGuacamoleAccess(booking, false, "Lease-ABC-123");
+        assertThat(booking.get("sub")).isEqualTo("dlabs-res-" + sessionId);
+        assertThat(booking.get("guacSessionId")).isEqualTo(sessionId);
+        assertThat(booking.get("guacamoleConnectionId")).isEqualTo(BigInteger.valueOf(123));
+
+        service.activatePreparedGuacamoleAccess(booking, "Lease-ABC-123");
+        service.deletePreparedGuacamoleAccess(booking);
+
+        verify(guacamoleProvisioningService).provisionTemporaryUser(
+            "guac:id:123", sessionId, expiresAt, accessUri, false
+        );
+        verify(guacamoleProvisioningService).provisionTemporaryUser(
+            "guac:id:123", sessionId, expiresAt, accessUri, true
+        );
+        verify(guacamoleProvisioningService).deleteTemporaryUser(sessionId, accessUri);
+    }
+
+    @Test
     void shouldKeepJwtExpirationAtReservationEndWhenReservationIsShorterThanMaxTtl() throws Exception {
         BigInteger now = getCurrentTimestamp();
         BigInteger end = now.add(BigInteger.valueOf(1800));

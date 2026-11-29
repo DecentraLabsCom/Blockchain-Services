@@ -212,6 +212,117 @@ class SamlAuthServiceTest {
         }
 
         @Test
+        void mapsDelegatedConsumerCheckInFailuresToTerminalProviderOutcomes() {
+            assertRemoteConsumerFailure(
+                "CHECKIN_CONTEXT_MISMATCH", "context",
+                decentralabs.blockchain.exception.AccessAuthorizationContextMismatchException.class
+            );
+            assertRemoteConsumerFailure(
+                "CHECKIN_FAILED", "failed",
+                decentralabs.blockchain.exception.AccessAuthorizationRejectedException.class
+            );
+            assertRemoteConsumerFailure(
+                "CHECKIN_SIGNER_NOT_AUTHORIZED", "unauthorized",
+                decentralabs.blockchain.exception.AccessAuthorizationRejectedException.class
+            );
+
+            verify(accessAuthorizationProvisioningService, never()).tryStart(anyString());
+            verify(accessCredentialDeliveryService, never()).deliver(any(), any(), any(), any());
+        }
+
+        @Test
+        void bookingReadScopeRequiresAnExactTokenAcrossStringAndCollectionClaims() {
+            org.springframework.test.util.ReflectionTestUtils.setField(samlAuthService, "requireBookingScope", true);
+            org.springframework.test.util.ReflectionTestUtils.setField(samlAuthService, "requiredBookingScope", "booking:read");
+            assertScopeAccepted("scope-string", "0xscope-string", "openid booking:read");
+            assertScopeAccepted("scope-list", "0xscope-list", java.util.List.of("openid", "booking:read"));
+
+            ProviderAccessCredentialRequest invalidRequest = providerRequest("scope-invalid", "0xscope-invalid");
+            when(marketplaceEndpointAuthService.enforceToken("scope-invalid", null)).thenReturn(Map.of(
+                "puc", TEST_PUC, "affiliation", TEST_AFFILIATION, "purpose", "lab_access",
+                "scope", "booking:read:admin", "reservationKey", "0xscope-invalid",
+                "labId", "42", "payerInstitutionWallet", "0xwallet"
+            ));
+
+            assertThatThrownBy(() -> samlAuthService.issueAccessCredential(invalidRequest))
+                .isInstanceOf(SecurityException.class).hasMessageContaining("missing required scope 'booking:read'");
+            verify(blockchainService, never()).getBookingInfoForCredentialPreparation(
+                "0xwallet", "0xscope-invalid", "42", TEST_PUC
+            );
+        }
+
+        private void assertScopeAccepted(String token, String reservationKey, Object scopeClaim) {
+            ProviderAccessCredentialRequest request = providerRequest(token, reservationKey);
+            when(marketplaceEndpointAuthService.enforceToken(token, null)).thenReturn(Map.of(
+                "puc", TEST_PUC, "affiliation", TEST_AFFILIATION, "purpose", "lab_access",
+                "scope", scopeClaim, "reservationKey", reservationKey, "labId", "42",
+                "payerInstitutionWallet", "0xwallet"
+            ));
+            Map<String, Object> bookingInfo = new HashMap<>(Map.of(
+                "reservationKey", reservationKey, "reservationStatus", java.math.BigInteger.ONE,
+                "resourceType", "lab"
+            ));
+            when(blockchainService.getBookingInfoForCredentialPreparation(
+                "0xwallet", reservationKey, "42", TEST_PUC
+            )).thenReturn(bookingInfo);
+            when(blockchainService.getAccessAuthorizationState("0xwallet", reservationKey, "42", TEST_PUC))
+                .thenReturn(Map.of("reservationStatus", java.math.BigInteger.ONE));
+
+            assertThatThrownBy(() -> samlAuthService.issueAccessCredential(request))
+                .isInstanceOf(decentralabs.blockchain.exception.AccessAuthorizationPendingException.class);
+        }
+
+        private ProviderAccessCredentialRequest providerRequest(String token, String reservationKey) {
+            ProviderAccessCredentialRequest request = new ProviderAccessCredentialRequest();
+            request.setMarketplaceToken(token);
+            request.setReservationKey(reservationKey);
+            request.setLabId("42");
+            return request;
+        }
+
+        private void assertRemoteConsumerFailure(
+            String reason,
+            String scenario,
+            Class<? extends RuntimeException> exceptionType
+        ) {
+            String providerToken = "provider-token-" + scenario;
+            String reservationKey = "0x" + scenario;
+            ProviderAccessCredentialRequest request = new ProviderAccessCredentialRequest();
+            request.setMarketplaceToken(providerToken);
+            request.setConsumerMarketplaceToken("consumer-token-" + scenario);
+            request.setReservationKey(reservationKey);
+            request.setLabId("42");
+
+            Map<String, Object> claims = Map.of(
+                "puc", TEST_PUC, "affiliation", TEST_AFFILIATION,
+                "bookingInfoAllowed", true, "purpose", "lab_access",
+                "reservationKey", reservationKey, "labId", "42", "payerInstitutionWallet", "0xwallet"
+            );
+            Map<String, Object> bookingInfo = new HashMap<>(Map.of(
+                "reservationKey", reservationKey,
+                "reservationStatus", java.math.BigInteger.ONE,
+                "resourceType", "lab"
+            ));
+            when(marketplaceEndpointAuthService.enforceToken(providerToken, null)).thenReturn(claims);
+            when(blockchainService.getBookingInfoForCredentialPreparation(
+                "0xwallet", reservationKey, "42", TEST_PUC
+            )).thenReturn(bookingInfo);
+            when(institutionalCheckInDirectoryService.resolveOrganizationBackendUrl(TEST_AFFILIATION))
+                .thenReturn("https://consumer.example");
+            CheckInResponse remoteBody = new CheckInResponse();
+            remoteBody.setReason(reason);
+            remoteBody.setTxHash("0x" + scenario);
+            when(remoteInstitutionalCheckInClient.queryStatus(
+                eq("https://consumer.example"), argThat(statusRequest ->
+                    request.getConsumerMarketplaceToken().equals(statusRequest.getMarketplaceToken())
+                        && reservationKey.equals(statusRequest.getReservationKey()))
+            )).thenReturn(new RemoteInstitutionalCheckInClient.RemoteCheckInResult(409, remoteBody, null));
+
+            assertThatThrownBy(() -> samlAuthService.issueAccessCredential(request))
+                .isInstanceOf(exceptionType);
+        }
+
+        @Test
         @DisplayName("Should issue provider credential only after access is authorized")
         void shouldIssueProviderCredentialOnlyAfterAccessIsAuthorized() throws Exception {
             ProviderAccessCredentialRequest request = new ProviderAccessCredentialRequest();

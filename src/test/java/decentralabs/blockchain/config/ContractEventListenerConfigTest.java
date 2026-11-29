@@ -9,12 +9,16 @@ import decentralabs.blockchain.service.intent.IntentService;
 import decentralabs.blockchain.service.labadmin.LabContentRetentionService;
 import decentralabs.blockchain.service.persistence.ReservationPersistenceService;
 import decentralabs.blockchain.service.persistence.ProviderSettlementPersistenceService;
+import decentralabs.blockchain.domain.ProviderInvoiceRecord;
+import decentralabs.blockchain.domain.ProviderSettlementOperation;
 import decentralabs.blockchain.service.billing.ProviderIncomeAccountingService;
 import decentralabs.blockchain.service.provider.StationCapacityService;
 import decentralabs.blockchain.service.wallet.InstitutionalTxManagerProvider;
 import decentralabs.blockchain.service.wallet.InstitutionalWalletService;
 import decentralabs.blockchain.service.wallet.WalletService;
 import decentralabs.blockchain.service.provider.DistributedReservationAvailabilityLockService;
+import decentralabs.blockchain.contract.Diamond;
+import decentralabs.blockchain.event.NetworkSwitchEvent;
 import java.math.BigInteger;
 import java.util.List;
 import java.util.Map;
@@ -30,6 +34,9 @@ import org.web3j.abi.FunctionEncoder;
 import org.web3j.abi.datatypes.Address;
 import org.web3j.abi.datatypes.generated.Bytes32;
 import org.web3j.abi.datatypes.Event;
+import org.web3j.abi.datatypes.Bool;
+import org.web3j.abi.datatypes.Utf8String;
+import org.web3j.abi.datatypes.generated.Uint256;
 import org.web3j.abi.datatypes.generated.Uint8;
 import org.web3j.abi.datatypes.generated.Uint96;
 import org.web3j.protocol.Web3j;
@@ -186,6 +193,33 @@ class ContractEventListenerConfigTest {
     }
 
     @Test
+    void networkSwitchClearsNetworkBoundContractCachesAndRestartsPolling() {
+        ReflectionTestUtils.setField(config, "eventListeningEnabled", true);
+        ReflectionTestUtils.setField(config, "cachedDiamond", mock(Diamond.class));
+        ReflectionTestUtils.setField(config, "writableDiamond", mock(Diamond.class));
+
+        config.onNetworkSwitch(new NetworkSwitchEvent(this, "sepolia", "polygon"));
+
+        assertThat(ReflectionTestUtils.getField(config, "cachedDiamond")).isNull();
+        assertThat(ReflectionTestUtils.getField(config, "writableDiamond")).isNull();
+        verify(providerIncomeAccountingService).resetNetworkContext();
+        verify(walletService).getWeb3jInstance();
+        verify(eventPollingFallbackService).resetForNetworkSwitch(web3j, "0x1234567890abcdef");
+    }
+
+    @Test
+    void networkSwitchDoesNothingWhenEventListeningIsDisabled() {
+        ReflectionTestUtils.setField(config, "eventListeningEnabled", false);
+        Diamond cached = mock(Diamond.class);
+        ReflectionTestUtils.setField(config, "cachedDiamond", cached);
+
+        config.onNetworkSwitch(new NetworkSwitchEvent(this, "sepolia", "polygon"));
+
+        assertThat(ReflectionTestUtils.getField(config, "cachedDiamond")).isSameAs(cached);
+        verifyNoInteractions(walletService, providerIncomeAccountingService, eventPollingFallbackService);
+    }
+
+    @Test
     void shouldFilterUnsupportedEventsDuringParsing() {
         ReflectionTestUtils.setField(config, "eventsToListen", "ReservationRequested, UnknownEvent ,ReservationConfirmed");
 
@@ -204,6 +238,221 @@ class ContractEventListenerConfigTest {
             "ProviderSettlementClaimPaid",
             "ProviderSettlementBatchInvalidated",
             "ProviderSettlementClaimInvalidated"
+        );
+    }
+
+    @Test
+    void decodesSettlementLifecycleLogsBeforeProjectingAccountingAndPersistence() {
+        String claimId = "0x" + "11".repeat(32);
+        String batchId = "0x" + "22".repeat(32);
+        String invoiceHash = "0x" + "33".repeat(32);
+        String scopeRoot = "0x" + "44".repeat(32);
+        String reservationId = "0x" + "55".repeat(32);
+        String actor = "0x00000000000000000000000000000000000000aa";
+        String recipient = "0x00000000000000000000000000000000000000bb";
+        BigInteger labId = BigInteger.valueOf(19);
+        BigInteger amount = BigInteger.valueOf(987_654_321);
+        String blockHash = "0x" + "ab".repeat(32);
+
+        Log submitted = providerEvent(
+            "ProviderSettlementClaimSubmitted",
+            new String[] {encodeBytes32Word(claimId), encodeUintTopic(labId), encodeAddressTopic(actor)},
+            encodeUintData(amount), encodeBytes32Word(batchId), encodeBytes32Word(invoiceHash)
+        );
+        submitted.setTransactionHash("0xsubmit");
+        submitted.setBlockNumber("0x2a");
+        submitted.setBlockHash(blockHash);
+        ReflectionTestUtils.invokeMethod(config, "handleContractEvent", "ProviderSettlementClaimSubmitted",
+            getSupportedEvents().get("ProviderSettlementClaimSubmitted"), submitted);
+
+        Log approved = providerEvent(
+            "ProviderSettlementClaimApproved",
+            new String[] {encodeBytes32Word(claimId), encodeAddressTopic(actor)},
+            encodeBytes32Word(invoiceHash)
+        );
+        approved.setTransactionHash("0xapprove");
+        approved.setBlockNumber("0x2b");
+        approved.setBlockHash(blockHash);
+        ReflectionTestUtils.invokeMethod(config, "handleContractEvent", "ProviderSettlementClaimApproved",
+            getSupportedEvents().get("ProviderSettlementClaimApproved"), approved);
+
+        Log paid = providerEvent(
+            "ProviderSettlementClaimPaid",
+            new String[] {encodeBytes32Word(claimId), encodeBytes32Word(invoiceHash), encodeAddressTopic(actor)},
+            encodeBytes32Word(scopeRoot)
+        );
+        paid.setTransactionHash("0xpaid");
+        paid.setBlockNumber("0x2c");
+        paid.setBlockHash(blockHash);
+        ReflectionTestUtils.invokeMethod(config, "handleContractEvent", "ProviderSettlementClaimPaid",
+            getSupportedEvents().get("ProviderSettlementClaimPaid"), paid);
+
+        Log batchCreated = providerEvent(
+            "ProviderSettlementBatchCreated",
+            new String[] {encodeBytes32Word(batchId), encodeUintTopic(labId), encodeAddressTopic(actor)},
+            encodeUintData(amount), encodeBytes32Word(scopeRoot)
+        );
+        ReflectionTestUtils.invokeMethod(config, "handleContractEvent", "ProviderSettlementBatchCreated",
+            getSupportedEvents().get("ProviderSettlementBatchCreated"), batchCreated);
+
+        Log scopeReferenced = providerEvent(
+            "ProviderSettlementScopeReferenced",
+            new String[] {encodeBytes32Word(batchId), encodeUintTopic(labId), encodeBytes32Word(claimId)},
+            encodeUintData(amount), encodeBytes32Word(scopeRoot)
+        );
+        ReflectionTestUtils.invokeMethod(config, "handleContractEvent", "ProviderSettlementScopeReferenced",
+            getSupportedEvents().get("ProviderSettlementScopeReferenced"), scopeReferenced);
+
+        Log accrued = providerEvent(
+            "ProviderReceivableAccrued",
+            new String[] {encodeUintTopic(labId), encodeBytes32Word(reservationId)},
+            encodeUintData(amount)
+        );
+        ReflectionTestUtils.invokeMethod(config, "handleContractEvent", "ProviderReceivableAccrued",
+            getSupportedEvents().get("ProviderReceivableAccrued"), accrued);
+
+        Log batchInvalidated = providerEvent(
+            "ProviderSettlementBatchInvalidated",
+            new String[] {encodeBytes32Word(batchId), encodeUintTopic(labId), encodeAddressTopic(actor)},
+            encodeUintData(amount), encodeUintData(BigInteger.ONE), encodeUintData(BigInteger.valueOf(4)),
+            encodeBytes32Word(scopeRoot), encodeUintData(BigInteger.valueOf(1_700_000_000L))
+        );
+        ReflectionTestUtils.invokeMethod(config, "handleContractEvent", "ProviderSettlementBatchInvalidated",
+            getSupportedEvents().get("ProviderSettlementBatchInvalidated"), batchInvalidated);
+
+        Log disputedClaim = providerEvent(
+            "ProviderSettlementClaimInvalidated",
+            new String[] {encodeBytes32Word(claimId), encodeBytes32Word(batchId), encodeUintTopic(labId)},
+            encodeUintData(amount), encodeUintData(BigInteger.ONE), encodeUintData(BigInteger.valueOf(4)),
+            encodeBytes32Word(scopeRoot), encodeAddressTopic(recipient), encodeUintData(BigInteger.valueOf(1_700_000_001L))
+        );
+        ReflectionTestUtils.invokeMethod(config, "handleContractEvent", "ProviderSettlementClaimInvalidated",
+            getSupportedEvents().get("ProviderSettlementClaimInvalidated"), disputedClaim);
+
+        Log reversedClaim = providerEvent(
+            "ProviderSettlementClaimInvalidated",
+            new String[] {encodeBytes32Word(invoiceHash), encodeBytes32Word(batchId), encodeUintTopic(labId)},
+            encodeUintData(amount), encodeUintData(BigInteger.ONE), encodeUintData(BigInteger.valueOf(2)),
+            encodeBytes32Word(scopeRoot), encodeAddressTopic(recipient), encodeUintData(BigInteger.valueOf(1_700_000_002L))
+        );
+        ReflectionTestUtils.invokeMethod(config, "handleContractEvent", "ProviderSettlementClaimInvalidated",
+            getSupportedEvents().get("ProviderSettlementClaimInvalidated"), reversedClaim);
+
+        verify(providerIncomeAccountingService).recordSettlementActivity(
+            eq("CLAIM_SUBMITTED"), eq(batchId), eq(claimId), eq(labId), eq(amount), eq(null), eq(null), eq(submitted)
+        );
+        verify(providerIncomeAccountingService).recordSettlementActivity(
+            eq("CLAIM_APPROVED"), eq(null), eq(claimId), eq(null), eq(null), eq(null), eq(null), eq(approved)
+        );
+        verify(providerIncomeAccountingService).recordSettlementActivity(
+            eq("CLAIM_PAID"), eq(null), eq(claimId), eq(null), eq(null), eq(null), eq(null), eq(paid)
+        );
+        verify(providerIncomeAccountingService).recordBatchCreated(batchId, labId, amount, scopeRoot, batchCreated);
+        verify(providerIncomeAccountingService).recordSettlementActivity(
+            eq("SCOPE_REFERENCED"), eq(batchId), eq(claimId), eq(labId), eq(amount), eq(scopeRoot), eq(null), eq(scopeReferenced)
+        );
+        verify(providerIncomeAccountingService).recordAccrual(labId, reservationId, amount, accrued);
+        verify(providerIncomeAccountingService).recordSettlementActivity(
+            eq("BATCH_INVALIDATED"), eq(batchId), eq(null), eq(labId), eq(amount), eq(null), eq(4), eq(batchInvalidated)
+        );
+        verify(providerIncomeAccountingService).recordSettlementActivity(
+            eq("CLAIM_INVALIDATED"), eq(batchId), eq(claimId), eq(labId), eq(amount), eq(null), eq(4), eq(disputedClaim)
+        );
+        verify(providerIncomeAccountingService).recordSettlementActivity(
+            eq("CLAIM_INVALIDATED"), eq(batchId), eq(invoiceHash), eq(labId), eq(amount), eq(null), eq(2), eq(reversedClaim)
+        );
+        verify(providerSettlementPersistenceService).markSettlementEvent(
+            ProviderSettlementOperation.Action.SUBMIT, claimId, invoiceHash, "0xsubmit", BigInteger.valueOf(42), blockHash, actor
+        );
+        verify(providerSettlementPersistenceService).markSettlementEvent(
+            ProviderSettlementOperation.Action.APPROVE, claimId, invoiceHash, "0xapprove", BigInteger.valueOf(43), blockHash, actor
+        );
+        verify(providerSettlementPersistenceService).markSettlementEvent(
+            ProviderSettlementOperation.Action.PAY, claimId, invoiceHash, "0xpaid", BigInteger.valueOf(44), blockHash, actor
+        );
+        verify(providerSettlementPersistenceService).markSettlementBatchInvalidated(batchId);
+        verify(providerSettlementPersistenceService).markSettlementClaimInvalidated(
+            claimId, ProviderInvoiceRecord.Status.DISPUTED
+        );
+        verify(providerSettlementPersistenceService).markSettlementClaimInvalidated(
+            invoiceHash, ProviderInvoiceRecord.Status.REVERSED
+        );
+    }
+
+    @Test
+    void decodesIntentOutcomeEventsAndKeepsFailureAndReservationIdentityFields() {
+        String labRequestId = "0x" + "61".repeat(32);
+        String reservationRequestId = "0x" + "62".repeat(32);
+        String reservationKey = "0x" + "63".repeat(32);
+        String pucHash = "0x" + "64".repeat(32);
+        BigInteger labId = BigInteger.valueOf(26);
+        String actor = "0x00000000000000000000000000000000000000ba";
+
+        Log labFailed = eventWithData(
+            "LabIntentProcessed",
+            new String[] {encodeBytes32Word(labRequestId)},
+            FunctionEncoder.encodeConstructor(List.of(
+                new Uint256(labId), new Utf8String("lab.add"), new Address(actor),
+                new Bool(false), new Utf8String("on-chain validation failed")
+            ))
+        );
+        labFailed.setTransactionHash("0xlab-failed");
+        labFailed.setBlockNumber("0x101");
+        ReflectionTestUtils.invokeMethod(config, "handleContractEvent", "LabIntentProcessed",
+            getSupportedEvents().get("LabIntentProcessed"), labFailed);
+
+        Log reservationFailed = eventWithData(
+            "ReservationIntentProcessed",
+            new String[] {encodeBytes32Word(reservationRequestId)},
+            FunctionEncoder.encodeConstructor(List.of(
+                new Bytes32(Numeric.hexStringToByteArray(reservationKey)),
+                new Utf8String("reservation.request"),
+                new Bytes32(Numeric.hexStringToByteArray(pucHash)),
+                new Address(actor), new Bool(false), new Utf8String("booking rejected")
+            ))
+        );
+        reservationFailed.setTransactionHash("0xreservation-failed");
+        reservationFailed.setBlockNumber("0x102");
+        ReflectionTestUtils.invokeMethod(config, "handleContractEvent", "ReservationIntentProcessed",
+            getSupportedEvents().get("ReservationIntentProcessed"), reservationFailed);
+
+        Log reservationSucceeded = eventWithData(
+            "ReservationIntentProcessed",
+            new String[] {encodeBytes32Word("0x" + "65".repeat(32))},
+            FunctionEncoder.encodeConstructor(List.of(
+                new Bytes32(Numeric.hexStringToByteArray(reservationKey)),
+                new Utf8String("reservation.cancel"),
+                new Bytes32(Numeric.hexStringToByteArray(pucHash)),
+                new Address(actor), new Bool(true), new Utf8String("")
+            ))
+        );
+        reservationSucceeded.setTransactionHash("0xreservation-succeeded");
+        reservationSucceeded.setBlockNumber("0x103");
+        ReflectionTestUtils.invokeMethod(config, "handleContractEvent", "ReservationIntentProcessed",
+            getSupportedEvents().get("ReservationIntentProcessed"), reservationSucceeded);
+
+        Log reservationConfirmed = providerEvent(
+            "ReservationConfirmedByGeneration",
+            new String[] {
+                encodeBytes32Word(reservationRequestId), encodeBytes32Word(reservationKey), encodeUintTopic(labId)
+            }
+        );
+        ReflectionTestUtils.invokeMethod(config, "handleContractEvent", "ReservationConfirmedByGeneration",
+            getSupportedEvents().get("ReservationConfirmedByGeneration"), reservationConfirmed);
+
+        verify(intentService).updateFromOnChain(
+            labRequestId, "failed", "0xlab-failed", 257L, labId.toString(), null, "on-chain validation failed"
+        );
+        verify(intentService).updateFromOnChain(
+            reservationRequestId, "failed", "0xreservation-failed", 258L, null,
+            reservationKey, pucHash, null, "booking rejected"
+        );
+        verify(intentService).updateFromOnChain(
+            "0x" + "65".repeat(32), "executed", "0xreservation-succeeded", 259L, null,
+            reservationKey, pucHash, null, null
+        );
+        verify(providerIncomeAccountingService).recordConfirmedGeneration(
+            reservationRequestId, reservationKey, labId, reservationConfirmed
         );
     }
 
@@ -489,6 +738,76 @@ class ContractEventListenerConfigTest {
     }
 
     @Test
+    void deniedReservationEventProjectsCancellationWithChainDetails() throws Exception {
+        BigInteger labId = BigInteger.valueOf(9);
+        String reservationKey = "0x" + "51".repeat(32);
+        String renter = "0x00000000000000000000000000000000000000ab";
+        Diamond diamond = mock(Diamond.class);
+        @SuppressWarnings("unchecked")
+        var reservationCall = (org.web3j.protocol.core.RemoteFunctionCall<Diamond.Reservation>)
+            mock(org.web3j.protocol.core.RemoteFunctionCall.class);
+        var reservation = new Diamond.Reservation(
+            labId, "0x00000000000000000000000000000000000000ef", BigInteger.ONE, renter,
+            BigInteger.valueOf(5), BigInteger.valueOf(100), BigInteger.valueOf(200),
+            BigInteger.ZERO, BigInteger.ZERO, "0x0", "0x0", BigInteger.ZERO
+        );
+        when(reservationCall.send()).thenReturn(reservation);
+        when(diamond.getReservation(any(byte[].class))).thenReturn(reservationCall);
+        stubReservationPucHash(diamond, "0x" + "00".repeat(32));
+        ReflectionTestUtils.setField(config, "cachedDiamond", diamond);
+
+        String reservationKeyTopic = encodeUintTopic(Numeric.toBigInt(reservationKey));
+        Log eventLog = eventWithData(
+            "ReservationRequestDenied",
+            new String[] { reservationKeyTopic, encodeUintTopic(labId) },
+            "0x" + encodeUintData(BigInteger.valueOf(4))
+        );
+
+        ReflectionTestUtils.invokeMethod(
+            config, "handleContractEvent", "ReservationRequestDenied",
+            getSupportedEvents().get("ReservationRequestDenied"), eventLog
+        );
+
+        verify(reservationPersistenceService).upsertReservation(
+            eq(reservationKey), eq("0x00000000000000000000000000000000000000ef"), eq("9"), eq(java.time.Instant.ofEpochSecond(100)),
+            eq(java.time.Instant.ofEpochSecond(200)), eq("CANCELLED")
+        );
+    }
+
+    @Test
+    void ignoresLogsWhoseTopicDoesNotMatchTheRegisteredEvent() {
+        Event denied = getSupportedEvents().get("ReservationRequestDenied");
+        Log unrelated = eventWithData(
+            "ReservationConfirmed", new String[] { encodeUintTopic(BigInteger.ONE), encodeUintTopic(BigInteger.TWO) }, "0x"
+        );
+
+        ReflectionTestUtils.invokeMethod(
+            config, "handleLogIfMatches", "ReservationRequestDenied", denied,
+            EventEncoder.encode(denied), unrelated
+        );
+
+        verifyNoInteractions(reservationPersistenceService, reservationNotificationService, intentService);
+    }
+
+    @Test
+    void gasRetryClassifierOnlyRetriesNodeReplacementFailures() {
+        assertThat((boolean) ReflectionTestUtils.invokeMethod(
+            config, "shouldRetryWithHigherGas", new IllegalStateException("replacement transaction underpriced")
+        )).isTrue();
+        assertThat((boolean) ReflectionTestUtils.invokeMethod(
+            config, "shouldRetryWithHigherGas", new IllegalStateException("nonce too low")
+        )).isTrue();
+        assertThat((boolean) ReflectionTestUtils.invokeMethod(
+            config, "shouldRetryWithHigherGas", new IllegalStateException("execution reverted")
+        )).isFalse();
+        assertThat((BigInteger) ReflectionTestUtils.invokeMethod(
+            config, "bumpGasPrice", BigInteger.valueOf(100)
+        )).isEqualTo(BigInteger.valueOf(120));
+        assertThat((BigInteger) ReflectionTestUtils.invokeMethod(config, "bumpGasPrice", new Object[] { null }))
+            .isEqualTo(BigInteger.ZERO);
+    }
+
+    @Test
     void shouldPersistCanceledBooking() {
         Map<String, Event> supported = getSupportedEvents();
         Event eventDefinition = supported.get("BookingCanceled");
@@ -630,6 +949,27 @@ class ContractEventListenerConfigTest {
 
     private String encodeUintData(BigInteger value) {
         return Numeric.toHexStringNoPrefixZeroPadded(value, 64);
+    }
+
+    private String encodeBytes32Word(String value) {
+        return Numeric.toHexStringNoPrefixZeroPadded(Numeric.toBigInt(value), 64);
+    }
+
+    private Log providerEvent(String eventName, String[] indexedWords, String... dataWords) {
+        return eventWithData(eventName, indexedWords, "0x" + String.join("", dataWords));
+    }
+
+    private Log eventWithData(String eventName, String[] indexedWords, String data) {
+        List<String> topics = new java.util.ArrayList<>();
+        topics.add(EventEncoder.encode(getSupportedEvents().get(eventName)));
+        for (String word : indexedWords) topics.add("0x" + word);
+        Log eventLog = new Log();
+        eventLog.setTopics(topics);
+        eventLog.setData(data);
+        eventLog.setTransactionHash("0x" + eventName.toLowerCase());
+        eventLog.setBlockNumber("0x1");
+        eventLog.setBlockHash("0x" + "ab".repeat(32));
+        return eventLog;
     }
 
     private void stubReservationPucHash(decentralabs.blockchain.contract.Diamond diamond, String hashHex) throws Exception {
@@ -1101,6 +1441,48 @@ class ContractEventListenerConfigTest {
     }
 
     @Test
+    void reconciliationDeduplicatesPersistedKeysAndSkipsReservationsThatCannotBeRehydratedOrAuthorized()
+        throws Exception {
+        String reservationKey = "0x" + "ab".repeat(32);
+        ReflectionTestUtils.setField(config, "reservationReconcileEnabled", true);
+        ReflectionTestUtils.setField(config, "providerFeaturesEnabled", true);
+        ReflectionTestUtils.setField(config, "reservationReconcileBatchSize", 10);
+        Diamond diamond = mock(Diamond.class);
+        ReflectionTestUtils.setField(config, "cachedDiamond", diamond);
+        when(reservationPersistenceService.findPendingReservationKeys(any(), eq(10)))
+            .thenReturn(List.of(reservationKey));
+        when(intentPersistenceService.findExecutedReservationRequestKeys(any(), eq(9)))
+            .thenReturn(List.of(reservationKey, "not-a-bytes32-key"));
+
+        Diamond.Reservation reservation = new Diamond.Reservation(
+            BigInteger.valueOf(19),
+            "0x00000000000000000000000000000000000000bb",
+            BigInteger.ONE,
+            "0x00000000000000000000000000000000000000cc",
+            BigInteger.ZERO,
+            BigInteger.valueOf(1_800_000_000L),
+            BigInteger.valueOf(1_800_003_600L),
+            BigInteger.ZERO,
+            BigInteger.ZERO,
+            "0x00000000000000000000000000000000000000dd",
+            "0x00000000000000000000000000000000000000ee",
+            BigInteger.ZERO
+        );
+        @SuppressWarnings("unchecked")
+        org.web3j.protocol.core.RemoteFunctionCall<Diamond.Reservation> reservationCall =
+            mock(org.web3j.protocol.core.RemoteFunctionCall.class);
+        when(diamond.getReservation(any(byte[].class))).thenReturn(reservationCall);
+        when(reservationCall.send()).thenReturn(reservation);
+
+        config.reconcilePendingReservations();
+
+        verify(reservationPersistenceService).findPendingReservationKeys(any(), eq(10));
+        verify(intentPersistenceService).findExecutedReservationRequestKeys(any(), eq(9));
+        verify(diamond).getReservation(any(byte[].class));
+        verifyNoInteractions(labMetadataService);
+    }
+
+    @Test
     void shouldSkipReservationProcessingWhenLocalWalletHasNoOnChainRole() throws Exception {
         ReflectionTestUtils.setField(config, "eventListeningEnabled", true);
         ReflectionTestUtils.setField(config, "providerFeaturesEnabled", true);
@@ -1239,6 +1621,151 @@ class ContractEventListenerConfigTest {
         );
     }
 
+    @Test
+    void providerConfirmsFmuReservationAtTheConcurrentCapacityBoundary() throws Exception {
+        ReflectionTestUtils.setField(config, "eventListeningEnabled", true);
+        ReflectionTestUtils.setField(config, "providerFeaturesEnabled", true);
+        String payer = "0x00000000000000000000000000000000000000cc";
+        String owner = "0x00000000000000000000000000000000000000dd";
+        String backend = "0x00000000000000000000000000000000000000bb";
+        when(institutionalWalletService.getInstitutionalWalletAddress()).thenReturn(backend);
+        when(stationCapacityService.requireCapacity()).thenReturn(3);
+
+        Diamond diamond = mock(Diamond.class);
+        ReflectionTestUtils.setField(config, "cachedDiamond", diamond);
+        org.web3j.protocol.core.RemoteFunctionCall<Diamond.Reservation> reservationCall = mockRemoteCall();
+        var reservation = new Diamond.Reservation(
+            BigInteger.valueOf(20), payer, BigInteger.valueOf(3600), owner, BigInteger.ZERO,
+            BigInteger.valueOf(1000), BigInteger.valueOf(2000), BigInteger.ZERO, BigInteger.ZERO,
+            payer, owner, BigInteger.ZERO
+        );
+        when(reservationCall.send()).thenReturn(reservation);
+        when(diamond.getReservation(any(byte[].class))).thenReturn(reservationCall);
+        stubReservationPucHash(diamond, "0x" + "56".repeat(32));
+
+        org.web3j.protocol.core.RemoteFunctionCall<Diamond.Lab> labCall = mockRemoteCall();
+        when(labCall.send()).thenReturn(new Diamond.Lab(
+            BigInteger.valueOf(20),
+            new Diamond.LabBase("https://lab.example.edu/metadata.json", BigInteger.ZERO,
+                "https://lab.example.edu/guacamole", "connection", BigInteger.ZERO, BigInteger.ONE)
+        ));
+        when(diamond.getLab(BigInteger.valueOf(20))).thenReturn(labCall);
+        org.web3j.protocol.core.RemoteFunctionCall<String> ownerCall = mockRemoteCall();
+        when(ownerCall.send()).thenReturn(owner);
+        when(diamond.ownerOf(BigInteger.valueOf(20))).thenReturn(ownerCall);
+        org.web3j.protocol.core.RemoteFunctionCall<String> backendCall = mockRemoteCall();
+        when(backendCall.send()).thenReturn(backend);
+        when(diamond.getAuthorizedBackend(owner)).thenReturn(backendCall);
+        org.web3j.protocol.core.RemoteFunctionCall<BigInteger> overlappingCall = mockRemoteCall();
+        when(overlappingCall.send()).thenReturn(BigInteger.TWO);
+        when(diamond.getConcurrentReservationCount(
+            eq(BigInteger.valueOf(20)), eq(BigInteger.valueOf(1000)), eq(BigInteger.valueOf(2000))
+        )).thenReturn(overlappingCall);
+
+        Diamond writable = mock(Diamond.class);
+        ReflectionTestUtils.setField(config, "writableDiamond", writable);
+        org.web3j.protocol.core.RemoteFunctionCall<org.web3j.protocol.core.methods.response.TransactionReceipt> confirmation = mockRemoteCall();
+        when(confirmation.send()).thenReturn(new org.web3j.protocol.core.methods.response.TransactionReceipt());
+        when(writable.confirmInstitutionalReservationRequestWithPucHash(any(), any(), any())).thenReturn(confirmation);
+        LabMetadata metadata = new LabMetadata();
+        metadata.setName("Capacity-limited FMU");
+        metadata.setMaxConcurrentUsers(3);
+        when(labMetadataService.getLabMetadataForLab(BigInteger.valueOf(20))).thenReturn(metadata);
+
+        ReflectionTestUtils.invokeMethod(
+            config, "handleContractEvent", "ReservationRequested",
+            getSupportedEvents().get("ReservationRequested"),
+            buildReservationRequestedLog(BigInteger.valueOf(20), "0x" + "cc".repeat(32), "0xfmu-capacity")
+        );
+
+        verify(diamond).getConcurrentReservationCount(
+            BigInteger.valueOf(20), BigInteger.valueOf(1000), BigInteger.valueOf(2000)
+        );
+        verify(labMetadataService).validateAvailability(metadata, java.time.Instant.ofEpochSecond(1000),
+            java.time.Instant.ofEpochSecond(2000), 3);
+        verify(writable).confirmInstitutionalReservationRequestWithPucHash(eq(payer), any(byte[].class), any());
+        verify(writable, never()).denyReservationRequestWithReason(any(byte[].class), any(BigInteger.class));
+    }
+
+    @Test
+    void providerPolicyViolationIsDeniedOnChainWithEligibilityReason() throws Exception {
+        ReflectionTestUtils.setField(config, "eventListeningEnabled", true);
+        ReflectionTestUtils.setField(config, "providerFeaturesEnabled", true);
+
+        String payerInstitution = "0x00000000000000000000000000000000000000cc";
+        String providerInstitution = "0x00000000000000000000000000000000000000dd";
+        String providerBackend = "0x00000000000000000000000000000000000000bb";
+        when(institutionalWalletService.getInstitutionalWalletAddress()).thenReturn(providerBackend);
+
+        Diamond diamond = mock(Diamond.class);
+        @SuppressWarnings("unchecked")
+        var reservationCall = (org.web3j.protocol.core.RemoteFunctionCall<Diamond.Reservation>) mock(
+            org.web3j.protocol.core.RemoteFunctionCall.class
+        );
+        var reservation = new Diamond.Reservation(
+            BigInteger.valueOf(20), payerInstitution, BigInteger.valueOf(3600), providerInstitution,
+            BigInteger.ZERO, BigInteger.valueOf(1000), BigInteger.valueOf(2000), BigInteger.ZERO,
+            BigInteger.ZERO, payerInstitution, providerInstitution, BigInteger.ZERO
+        );
+        when(reservationCall.send()).thenReturn(reservation);
+        when(diamond.getReservation(any(byte[].class))).thenReturn(reservationCall);
+        stubReservationPucHash(diamond, "0x" + "56".repeat(32));
+
+        @SuppressWarnings("unchecked")
+        var labCall = (org.web3j.protocol.core.RemoteFunctionCall<Diamond.Lab>) mock(
+            org.web3j.protocol.core.RemoteFunctionCall.class
+        );
+        when(labCall.send()).thenReturn(new Diamond.Lab(
+            BigInteger.valueOf(20),
+            new Diamond.LabBase("https://lab.example.edu/metadata.json", BigInteger.ZERO,
+                "https://lab.example.edu/guacamole", "connection", BigInteger.ZERO, BigInteger.ZERO)
+        ));
+        when(diamond.getLab(BigInteger.valueOf(20))).thenReturn(labCall);
+
+        @SuppressWarnings("unchecked")
+        var ownerCall = (org.web3j.protocol.core.RemoteFunctionCall<String>) mock(
+            org.web3j.protocol.core.RemoteFunctionCall.class
+        );
+        when(ownerCall.send()).thenReturn(providerInstitution);
+        when(diamond.ownerOf(BigInteger.valueOf(20))).thenReturn(ownerCall);
+        @SuppressWarnings("unchecked")
+        var backendCall = (org.web3j.protocol.core.RemoteFunctionCall<String>) mock(
+            org.web3j.protocol.core.RemoteFunctionCall.class
+        );
+        when(backendCall.send()).thenReturn(providerBackend);
+        when(diamond.getAuthorizedBackend(providerInstitution)).thenReturn(backendCall);
+        ReflectionTestUtils.setField(config, "cachedDiamond", diamond);
+
+        Diamond writableDiamond = mock(Diamond.class);
+        ReflectionTestUtils.setField(config, "writableDiamond", writableDiamond);
+        @SuppressWarnings("unchecked")
+        var denyCall = (org.web3j.protocol.core.RemoteFunctionCall<org.web3j.protocol.core.methods.response.TransactionReceipt>)
+            mock(org.web3j.protocol.core.RemoteFunctionCall.class);
+        when(denyCall.send()).thenReturn(new org.web3j.protocol.core.methods.response.TransactionReceipt());
+        when(writableDiamond.denyReservationRequestWithReason(any(byte[].class), any(BigInteger.class)))
+            .thenReturn(denyCall);
+
+        LabMetadata metadata = new LabMetadata();
+        metadata.setName("Provider Lab");
+        when(labMetadataService.getLabMetadataForLab(BigInteger.valueOf(20))).thenReturn(metadata);
+        org.mockito.Mockito.doThrow(new IllegalArgumentException("lab not available on requested window"))
+            .when(labMetadataService).validateAvailability(any(), any(), any(), anyInt());
+
+        String reservationKey = "0x" + "cc".repeat(32);
+        ReflectionTestUtils.invokeMethod(
+            config, "handleContractEvent", "ReservationRequested",
+            getSupportedEvents().get("ReservationRequested"),
+            buildReservationRequestedLog(BigInteger.valueOf(20), reservationKey, "0xpolicy-rejected")
+        );
+
+        verify(writableDiamond).denyReservationRequestWithReason(
+            any(byte[].class), eq(BigInteger.valueOf(2))
+        );
+        verify(writableDiamond, never()).confirmInstitutionalReservationRequestWithPucHash(any(), any(), any());
+        var processingStates = (java.util.Map<?, ?>) ReflectionTestUtils.getField(config, "reservationProcessingGuard");
+        assertThat(processingStates.containsKey(reservationKey)).isTrue();
+    }
+
     private Log buildReservationRequestedLog(BigInteger labId, String reservationKey, String transactionHash) {
         Event eventDefinition = getSupportedEvents().get("ReservationRequested");
         String signature = EventEncoder.encode(eventDefinition);
@@ -1257,5 +1784,10 @@ class ContractEventListenerConfigTest {
         eventLog.setTransactionHash(transactionHash);
         eventLog.setBlockNumber("0x500");
         return eventLog;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T> org.web3j.protocol.core.RemoteFunctionCall<T> mockRemoteCall() {
+        return (org.web3j.protocol.core.RemoteFunctionCall<T>) mock(org.web3j.protocol.core.RemoteFunctionCall.class);
     }
 }

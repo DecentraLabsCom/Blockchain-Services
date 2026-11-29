@@ -111,16 +111,16 @@ public class InstitutionalCheckInOutboxService {
      * the reservation. A FAILED row that already owns a nonce must retain that
      * nonce so a retry cannot create a permanent gap in the wallet sequence.
      * MINED_FAILED has consumed its nonce on-chain and may start with a new
-     * allocation.
+     * allocation with the active signer.
      */
-    public InstitutionalCheckInOutboxRecord restartTerminalFailure(long id) {
+    public InstitutionalCheckInOutboxRecord restartTerminalFailure(long id, String activeWalletAddress) {
         requireConfigured();
         jdbcTemplate.update(
             """
             UPDATE institutional_checkin_outbox
             SET wallet_address = CASE
                     WHEN status = 'FAILED' AND nonce IS NOT NULL THEN wallet_address
-                    ELSE NULL
+                    ELSE ?
                 END,
                 chain_id = CASE
                     WHEN status = 'FAILED' AND nonce IS NOT NULL THEN chain_id
@@ -135,7 +135,6 @@ public class InstitutionalCheckInOutboxService {
                       OR (status = 'FAILED' AND nonce IS NULL) THEN generation + 1
                     ELSE generation
                 END,
-                status = 'PENDING',
                 attempts = 0,
                 next_attempt_at = CURRENT_TIMESTAMP,
                 tx_hash = CASE
@@ -160,10 +159,11 @@ public class InstitutionalCheckInOutboxService {
                 mined_at = NULL,
                 last_error = NULL,
                 version = version + 1,
-                updated_at = CURRENT_TIMESTAMP
+                updated_at = CURRENT_TIMESTAMP,
+                status = 'PENDING'
             WHERE id = ? AND status IN ('MINED_FAILED', 'FAILED')
             """,
-            id
+            activeWalletAddress, id
         );
         return findById(id);
     }

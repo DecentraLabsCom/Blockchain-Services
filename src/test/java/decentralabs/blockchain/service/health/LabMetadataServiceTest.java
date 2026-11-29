@@ -597,6 +597,73 @@ class LabMetadataServiceTest {
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("maintenance");
         }
+
+        @Test
+        @DisplayName("Should validate local availability boundaries and use UTC for an unknown zone")
+        void shouldValidateAvailabilityBoundariesWithUtcFallback() {
+            LabMetadata metadata = LabMetadata.builder()
+                .name("Unknown timezone lab")
+                .timezone("Mars/Olympus")
+                .availableDays(List.of(DayOfWeek.MONDAY))
+                .availableHours(new decentralabs.blockchain.dto.health.TimeRange(LocalTime.of(8, 0), LocalTime.of(14, 0)))
+                .opens(Instant.parse("2026-03-02T10:00:00Z").getEpochSecond())
+                .closes(Instant.parse("2026-03-02T12:00:00Z").getEpochSecond())
+                .timeSlots(List.of(120))
+                .build();
+
+            metadataService.validateAvailability(metadata,
+                Instant.parse("2026-03-02T10:00:00Z"), Instant.parse("2026-03-02T12:00:00Z"), 1);
+
+            assertThatThrownBy(() -> metadataService.validateAvailability(metadata,
+                Instant.parse("2026-03-02T09:00:00Z"), Instant.parse("2026-03-02T11:00:00Z"), 1))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Reservation starts before lab opens");
+            assertThatThrownBy(() -> metadataService.validateAvailability(metadata,
+                Instant.parse("2026-03-02T10:00:00Z"), Instant.parse("2026-03-02T13:00:00Z"), 1))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Reservation ends after lab closes");
+
+            LabMetadata officeHours = LabMetadata.builder()
+                .name("Office-hours lab")
+                .timezone("UTC")
+                .availableHours(new decentralabs.blockchain.dto.health.TimeRange(LocalTime.of(10, 0), LocalTime.of(12, 0)))
+                .build();
+            assertThatThrownBy(() -> metadataService.validateAvailability(officeHours,
+                Instant.parse("2026-03-02T10:00:00Z"), Instant.parse("2026-03-02T13:00:00Z"), 1))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Reservation time outside available hours");
+        }
+
+        @Test
+        @DisplayName("Should parse ISO maintenance windows and skip entries with invalid dates")
+        void shouldParseIsoMaintenanceWindowsAndIgnoreMalformedEntries() {
+            String json = """
+                {
+                    "name": "Maintenance schedule",
+                    "description": "ISO and malformed maintenance windows",
+                    "attributes": [{
+                        "trait_type": "unavailableWindows",
+                        "value": [
+                            {
+                                "startUnix": 999999999999999999999999999999999999999,
+                                "start": "2026-03-10T09:00:00Z",
+                                "end": "2026-03-10T11:00:00Z",
+                                "reason": "planned service"
+                            },
+                            { "start": "not-a-date", "end": "2026-03-11T11:00:00Z" }
+                        ]
+                    }]
+                }
+                """;
+            when(metadataClient.fetch(anyString(), any())).thenReturn(json.getBytes(StandardCharsets.UTF_8));
+
+            LabMetadata metadata = metadataService.getLabMetadata("https://example.com/maintenance.json");
+
+            assertThat(metadata.getUnavailableWindows()).hasSize(1);
+            assertThat(metadata.getUnavailableWindows().get(0).getStart())
+                .isEqualTo(Instant.parse("2026-03-10T09:00:00Z"));
+            assertThat(metadata.getUnavailableWindows().get(0).getReason()).isEqualTo("planned service");
+        }
     }
 
     // Helper methods to create test JSON

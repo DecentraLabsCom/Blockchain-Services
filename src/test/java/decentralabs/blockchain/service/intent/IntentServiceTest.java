@@ -29,9 +29,16 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.springframework.web.server.ResponseStatusException;
 import org.springframework.test.util.ReflectionTestUtils;
+import org.web3j.protocol.Web3j;
+import org.web3j.protocol.core.RemoteFunctionCall;
+import org.web3j.tx.TransactionManager;
+import org.web3j.tx.gas.ContractGasProvider;
+import org.web3j.utils.Numeric;
 
+import decentralabs.blockchain.contract.Diamond;
 import decentralabs.blockchain.dto.intent.ActionIntentPayload;
 import decentralabs.blockchain.dto.intent.IntentAction;
+import decentralabs.blockchain.dto.intent.IntentAckResponse;
 import decentralabs.blockchain.dto.intent.IntentMeta;
 import decentralabs.blockchain.dto.intent.IntentStatus;
 import decentralabs.blockchain.util.PucHashUtil;
@@ -172,6 +179,50 @@ class IntentServiceTest {
         assertEquals(IntentStatus.AUTHORIZED_PENDING_REGISTRATION, legacy.getStatus());
         assertSame(legacy, service.getQueuedIntents().get("legacy-cancel-booking"));
         verify(persistenceService).upsert(legacy);
+    }
+
+    @Test
+    void reconcileExpiresExecutableIntentsAndEvictsOnlyOldTerminalRecords() {
+        long now = Instant.now().getEpochSecond();
+        IntentRecord expiredQueued = new IntentRecord("expired-queued", IntentAction.LAB_LIST.getWireValue(), "provider");
+        expiredQueued.setStatus(IntentStatus.QUEUED);
+        expiredQueued.setExpiresAt(now - 1);
+        expiredQueued.setPayloadJson("{\"secret\":\"execution payload\"}");
+        IntentRecord expiredRegistration = new IntentRecord(
+            "expired-registration", IntentAction.LAB_LIST.getWireValue(), "provider"
+        );
+        expiredRegistration.setStatus(IntentStatus.AUTHORIZED_PENDING_REGISTRATION);
+        expiredRegistration.setExpiresAt(now - 1);
+        IntentRecord expiredExecution = new IntentRecord(
+            "expired-execution", IntentAction.LAB_LIST.getWireValue(), "provider"
+        );
+        expiredExecution.setStatus(IntentStatus.IN_PROGRESS);
+        expiredExecution.setExpiresAt(now - 1);
+        IntentRecord oldTerminal = new IntentRecord("old-terminal", IntentAction.LAB_LIST.getWireValue(), "provider");
+        oldTerminal.setStatus(IntentStatus.FAILED);
+        oldTerminal.setSigner("0xsigner");
+        oldTerminal.setNonce(7L);
+        oldTerminal.setUpdatedAt(Instant.now().minusSeconds(7200));
+
+        service.getQueuedIntents().put(expiredQueued.getRequestId(), expiredQueued);
+        service.getQueuedIntents().put(expiredRegistration.getRequestId(), expiredRegistration);
+        service.getQueuedIntents().put(expiredExecution.getRequestId(), expiredExecution);
+        service.getQueuedIntents().put(oldTerminal.getRequestId(), oldTerminal);
+
+        service.reconcile();
+
+        assertEquals(IntentStatus.REJECTED, expiredQueued.getStatus());
+        assertEquals("expired", expiredQueued.getReason());
+        assertNull(expiredQueued.getPayloadJson());
+        assertEquals(IntentStatus.REJECTED, expiredRegistration.getStatus());
+        assertEquals(IntentStatus.REJECTED, expiredExecution.getStatus());
+        assertFalse(service.getQueuedIntents().containsKey(oldTerminal.getRequestId()));
+        verify(persistenceService).upsert(expiredQueued);
+        verify(persistenceService).upsert(expiredRegistration);
+        verify(persistenceService).upsert(expiredExecution);
+        verify(webhookService).notify(expiredQueued);
+        verify(webhookService).notify(expiredRegistration);
+        verify(webhookService).notify(expiredExecution);
     }
 
     @Test
@@ -324,6 +375,152 @@ class IntentServiceTest {
     }
 
     @Test
+    @DisplayName("WebAuthn assertions support RSA COSE credentials as well as elliptic-curve keys")
+    void webauthnAssertionVerifiesRsaCoseCredential() throws Exception {
+        String puc = "rsa-user@institution.edu";
+        String credentialId = Base64.getUrlEncoder().withoutPadding()
+            .encodeToString("rsa-credential".getBytes(StandardCharsets.UTF_8));
+        IntentChallengeDigestService.Challenge expectedChallenge = testChallenge();
+        KeyPairGenerator keyPairGenerator = KeyPairGenerator.getInstance("RSA");
+        keyPairGenerator.initialize(2048);
+        KeyPair keyPair = keyPairGenerator.generateKeyPair();
+        java.security.interfaces.RSAPublicKey publicKey =
+            (java.security.interfaces.RSAPublicKey) keyPair.getPublic();
+        byte[] coseKey = coseRsaKey(
+            unsignedFixed(publicKey.getModulus().toByteArray(), (publicKey.getModulus().bitLength() + 7) / 8),
+            publicKey.getPublicExponent().toByteArray()
+        );
+        String publicKeyB64 = Base64.getUrlEncoder().withoutPadding().encodeToString(coseKey);
+        byte[] clientData = ("{\"type\":\"webauthn.get\",\"challenge\":\""
+            + expectedChallenge.challengeBase64Url() + "\",\"origin\":\"https://localhost\"}")
+            .getBytes(StandardCharsets.UTF_8);
+        byte[] authenticatorData = authenticatorDataWithFlags(0x05);
+        authenticatorData[36] = 0x01;
+        Signature signer = Signature.getInstance("SHA256withRSA");
+        signer.initSign(keyPair.getPrivate());
+        signer.update(concat(authenticatorData,
+            java.security.MessageDigest.getInstance("SHA-256").digest(clientData)));
+        WebauthnCredentialService.WebauthnCredential credential = new WebauthnCredentialService.WebauthnCredential(
+            credentialId, publicKeyB64, "rsa-aaguid", 0L, true, 1L, 1L, null, "cross-platform", false, "usb"
+        );
+        when(webauthnCredentialService.advanceSignCount(puc, credentialId, 1L)).thenReturn(true);
+
+        invokeVerifyWebauthnAssertion(
+            credential,
+            puc,
+            credentialId,
+            Base64.getUrlEncoder().withoutPadding().encodeToString(clientData),
+            Base64.getUrlEncoder().withoutPadding().encodeToString(authenticatorData),
+            Base64.getUrlEncoder().withoutPadding().encodeToString(signer.sign()),
+            expectedChallenge
+        );
+
+        verify(webauthnCredentialService).advanceSignCount(puc, credentialId, 1L);
+    }
+
+    @Test
+    @DisplayName("A verified WebAuthn intent is acknowledged only after durable acceptance")
+    void processIntentPersistsTheVerifiedIntentBeforeReturningAcceptedAck() throws Exception {
+        SignedIntent signed = signedLabListIntent();
+        when(verifier.verify(eq(IntentAction.LAB_LIST), eq(signed.meta()), eq(signed.payload()), isNull(), anyString()))
+            .thenReturn(new Eip712IntentVerifier.VerificationResult(true, signed.meta().getSigner(), signed.meta().getPayloadHash(), null));
+
+        IntentAckResponse ack = service.processIntent(signed.submission());
+
+        assertEquals(signed.meta().getRequestId(), ack.getRequestId());
+        assertEquals("accepted", ack.getStatus());
+        IntentRecord persisted = service.getQueuedIntents().get(signed.meta().getRequestId());
+        assertNotNull(persisted);
+        assertEquals(IntentStatus.AUTHORIZED_PENDING_REGISTRATION, persisted.getStatus());
+        assertEquals(IntentAction.LAB_LIST.getWireValue(), persisted.getAction());
+        assertEquals("42", persisted.getLabId());
+        assertNotNull(persisted.getPayloadJson());
+        verify(persistenceService).upsert(argThat(record ->
+            record.getRequestId().equals(signed.meta().getRequestId())
+                && record.getStatus() == IntentStatus.AUTHORIZED_PENDING_REGISTRATION));
+        assertNull(signed.submission().getInstitutionalSessionToken());
+        assertNull(signed.submission().getWebauthnSignature());
+    }
+
+    @Test
+    @DisplayName("An invalid EIP-712 signature is rejected without persisting or caching the intent")
+    void processIntentRejectsInvalidTypedSignatureWithoutAcceptingIt() throws Exception {
+        SignedIntent signed = signedLabListIntent();
+        when(verifier.verify(eq(IntentAction.LAB_LIST), eq(signed.meta()), eq(signed.payload()), isNull(), anyString()))
+            .thenReturn(new Eip712IntentVerifier.VerificationResult(false, null, null, "signature_mismatch"));
+
+        IntentAckResponse ack = service.processIntent(signed.submission());
+
+        assertEquals("rejected", ack.getStatus());
+        assertEquals("invalid_signature", ack.getReason());
+        assertEquals(IntentStatus.REJECTED, service.getQueuedIntents().get(signed.meta().getRequestId()).getStatus());
+        verify(persistenceService).upsert(argThat(record -> record.getStatus() == IntentStatus.REJECTED));
+    }
+
+    @Test
+    @DisplayName("A database failure prevents an accepted acknowledgement from being cached")
+    void processIntentReturnsUnavailableWhenDurabilityFails() throws Exception {
+        SignedIntent signed = signedLabListIntent();
+        when(verifier.verify(eq(IntentAction.LAB_LIST), eq(signed.meta()), eq(signed.payload()), isNull(), anyString()))
+            .thenReturn(new Eip712IntentVerifier.VerificationResult(true, signed.meta().getSigner(), signed.meta().getPayloadHash(), null));
+        org.mockito.Mockito.doThrow(new IntentPersistenceException("database unavailable"))
+            .when(persistenceService).upsert(any());
+
+        ResponseStatusException failure = assertThrows(ResponseStatusException.class,
+            () -> service.processIntent(signed.submission()));
+
+        assertEquals(503, failure.getStatusCode().value());
+        assertEquals("intent_persistence_unavailable", failure.getReason());
+        assertFalse(service.getQueuedIntents().containsKey(signed.meta().getRequestId()));
+        assertNull(signed.submission().getInstitutionalSessionToken());
+    }
+
+    @Test
+    @DisplayName("A signer cannot submit two accepted intents with the same nonce")
+    void processIntentRejectsASecondRequestUsingTheAlreadyAcceptedNonce() throws Exception {
+        SignedIntent first = signedLabListIntent();
+        when(verifier.verify(eq(IntentAction.LAB_LIST), eq(first.meta()), eq(first.payload()), isNull(), anyString()))
+            .thenReturn(new Eip712IntentVerifier.VerificationResult(true, first.meta().getSigner(), first.meta().getPayloadHash(), null));
+        assertEquals("accepted", service.processIntent(first.submission()).getStatus());
+
+        SignedIntent second = signedLabListIntent();
+        second.meta().setNonce(first.meta().getNonce());
+
+        IntentAckResponse ack = service.processIntent(second.submission());
+
+        assertEquals("rejected", ack.getStatus());
+        assertEquals("nonce_replay", ack.getReason());
+        verify(persistenceService, times(2)).upsert(any());
+    }
+
+    @Test
+    @DisplayName("A valid ceremony cannot revive an expired intent")
+    void processIntentPersistsExpiredStatusAfterVerifyingTheCeremony() throws Exception {
+        SignedIntent signed = signedLabListIntent();
+        signed.meta().setExpiresAt(Instant.now().minusSeconds(1).getEpochSecond());
+
+        IntentAckResponse ack = service.processIntent(signed.submission());
+
+        assertEquals("rejected", ack.getStatus());
+        assertEquals("expired", ack.getReason());
+        assertEquals(IntentStatus.REJECTED, service.getQueuedIntents().get(signed.meta().getRequestId()).getStatus());
+        verify(verifier, never()).verify(any(), any(), any(), any(), anyString());
+    }
+
+    @Test
+    @DisplayName("A persisted authorization challenge must use the supported digest scheme")
+    void processIntentRejectsAChallengeFromAnUnsupportedScheme() throws Exception {
+        SignedIntent signed = signedLabListIntent();
+
+        ResponseStatusException failure = assertThrows(ResponseStatusException.class,
+            () -> service.processIntent(signed.submission(), testChallenge().challengeBase64Url(), "legacy-v0"));
+
+        assertEquals("webauthn_challenge_mismatch", failure.getReason());
+        assertFalse(service.getQueuedIntents().containsKey(signed.meta().getRequestId()));
+        assertNull(signed.submission().getWebauthnCredentialId());
+    }
+
+    @Test
     @DisplayName("Preferred verification accepts an assertion without the UV flag")
     void preferredVerificationAcceptsAssertionWithoutUv() throws Exception {
         ReflectionTestUtils.setField(service, "webauthnRpId", "localhost");
@@ -349,6 +546,69 @@ class IntentServiceTest {
     void institutionalSessionIdentityIsUsedForIntentPucResolution() {
         assertDoesNotThrow(() -> institutionalSessionCredentialService.validate("token"));
         verify(institutionalSessionCredentialService).validate("token");
+    }
+
+    @Test
+    @DisplayName("Chain-backed creator and price reads return normalized contract values")
+    void chainLookupsReadCreatorPucHashAndLabPrice() throws Exception {
+        IntentService chainReader = newChainLookupService();
+        Web3j web3j = mock(Web3j.class);
+        Diamond diamond = mock(Diamond.class);
+        BigInteger labId = BigInteger.valueOf(42);
+        RemoteFunctionCall<byte[]> hashCall = mockRemoteCall();
+        RemoteFunctionCall<Diamond.Lab> labCall = mockRemoteCall();
+        byte[] pucHash = Numeric.hexStringToByteArray("0x" + "ab".repeat(32));
+        when(walletService.getWeb3jInstance()).thenReturn(web3j);
+        when(diamond.getPucHash(labId)).thenReturn(hashCall);
+        when(hashCall.send()).thenReturn(pucHash);
+        when(diamond.getLab(labId)).thenReturn(labCall);
+        when(labCall.send()).thenReturn(new Diamond.Lab(labId, new Diamond.LabBase(
+            "https://lab.example.edu/metadata.json", BigInteger.valueOf(73),
+            "https://lab.example.edu/guacamole", "connection", BigInteger.ZERO, BigInteger.ZERO
+        )));
+
+        try (var diamondLoader = org.mockito.Mockito.mockStatic(Diamond.class)) {
+            diamondLoader.when(() -> Diamond.load(
+                eq("0x0000000000000000000000000000000000000001"), eq(web3j),
+                any(TransactionManager.class), any(ContractGasProvider.class)
+            )).thenReturn(diamond);
+
+            assertEquals("0x" + "ab".repeat(32), chainReader.fetchCreatorPucHash(labId));
+            assertEquals(BigInteger.valueOf(73), chainReader.fetchLabPrice(labId));
+        }
+        verify(diamond).getPucHash(labId);
+        verify(diamond).getLab(labId);
+    }
+
+    @Test
+    @DisplayName("Chain lookup RPC failures are translated to gateway errors")
+    void chainLookupFailuresAreMappedToBadGateway() {
+        IntentService chainReader = newChainLookupService();
+        when(walletService.getWeb3jInstance()).thenThrow(new IllegalStateException("RPC unavailable"));
+
+        ResponseStatusException creatorFailure = assertThrows(ResponseStatusException.class,
+            () -> chainReader.fetchCreatorPucHash(BigInteger.ONE));
+        assertEquals(502, creatorFailure.getStatusCode().value());
+        assertEquals("creator_hash_lookup_failed", creatorFailure.getReason());
+
+        ResponseStatusException priceFailure = assertThrows(ResponseStatusException.class,
+            () -> chainReader.fetchLabPrice(BigInteger.ONE));
+        assertEquals(502, priceFailure.getStatusCode().value());
+        assertEquals("lab_price_lookup_failed", priceFailure.getReason());
+    }
+
+    private IntentService newChainLookupService() {
+        return new IntentService(
+            "15s", 60000L, verifier, persistenceService, webhookService,
+            institutionalSessionCredentialService, webauthnCredentialService, walletService,
+            challengeDigestService, "0x0000000000000000000000000000000000000001",
+            meterRegistry, backendUrlResolver, backendOperatingModeConfiguration
+        );
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T> RemoteFunctionCall<T> mockRemoteCall() {
+        return (RemoteFunctionCall<T>) mock(RemoteFunctionCall.class);
     }
 
     private IntentMeta createValidMeta() {
@@ -393,6 +653,58 @@ class IntentServiceTest {
         payload.setAssertionHash("0x" + "b".repeat(64));
         return payload;
     }
+
+    private SignedIntent signedLabListIntent() throws Exception {
+        String puc = "user@institution.edu";
+        String credentialId = Base64.getUrlEncoder().withoutPadding()
+            .encodeToString("credential-process-intent".getBytes(StandardCharsets.UTF_8));
+        IntentChallengeDigestService.Challenge challenge = testChallenge();
+        KeyPairGenerator keyPairGenerator = KeyPairGenerator.getInstance("EC");
+        keyPairGenerator.initialize(new ECGenParameterSpec("secp256r1"));
+        KeyPair keyPair = keyPairGenerator.generateKeyPair();
+        ECPublicKey publicKey = (ECPublicKey) keyPair.getPublic();
+        String publicKeyB64 = Base64.getUrlEncoder().withoutPadding().encodeToString(coseEcKey(
+            unsignedFixed(publicKey.getW().getAffineX().toByteArray(), 32),
+            unsignedFixed(publicKey.getW().getAffineY().toByteArray(), 32)
+        ));
+
+        String clientDataJson = "{\"type\":\"webauthn.get\",\"challenge\":\""
+            + challenge.challengeBase64Url() + "\",\"origin\":\"https://localhost\"}";
+        byte[] clientData = clientDataJson.getBytes(StandardCharsets.UTF_8);
+        byte[] authenticatorData = new byte[37];
+        byte[] rpIdHash = java.security.MessageDigest.getInstance("SHA-256")
+            .digest("localhost".getBytes(StandardCharsets.UTF_8));
+        System.arraycopy(rpIdHash, 0, authenticatorData, 0, rpIdHash.length);
+        authenticatorData[32] = 0x05;
+        authenticatorData[36] = 0x01;
+        Signature signature = Signature.getInstance("SHA256withECDSA");
+        signature.initSign(keyPair.getPrivate());
+        signature.update(concat(authenticatorData,
+            java.security.MessageDigest.getInstance("SHA-256").digest(clientData)));
+
+        IntentMeta meta = createValidMeta();
+        meta.setAction(IntentAction.LAB_LIST.getId());
+        ActionIntentPayload payload = createValidActionPayload();
+        creatorHashToReturn = payload.getPucHash();
+        IntentSubmission submission = new IntentSubmission();
+        submission.setMeta(meta);
+        submission.setActionPayload(payload);
+        submission.setInstitutionalSessionToken("institutional-token");
+        submission.setWebauthnCredentialId(credentialId);
+        submission.setWebauthnClientDataJSON(Base64.getUrlEncoder().withoutPadding().encodeToString(clientData));
+        submission.setWebauthnAuthenticatorData(Base64.getUrlEncoder().withoutPadding().encodeToString(authenticatorData));
+        submission.setWebauthnSignature(Base64.getUrlEncoder().withoutPadding().encodeToString(signature.sign()));
+        submission.setSignature("0xintent-signature");
+
+        WebauthnCredentialService.WebauthnCredential credential = new WebauthnCredentialService.WebauthnCredential(
+            credentialId, publicKeyB64, "aaguid", 0L, true, 1L, 1L, null, "platform", true, "internal"
+        );
+        when(webauthnCredentialService.findCredential(puc, credentialId)).thenReturn(Optional.of(credential));
+        lenient().when(webauthnCredentialService.advanceSignCount(puc, credentialId, 1L)).thenReturn(true);
+        return new SignedIntent(meta, payload, submission);
+    }
+
+    private record SignedIntent(IntentMeta meta, ActionIntentPayload payload, IntentSubmission submission) {}
 
     @Nested
     @DisplayName("Validation Tests")
@@ -1061,6 +1373,30 @@ class IntentServiceTest {
         result.write(0x21); writeByteString(result, x);
         result.write(0x22); writeByteString(result, y);
         return result.toByteArray();
+    }
+
+    private byte[] coseRsaKey(byte[] modulus, byte[] exponent) {
+        java.io.ByteArrayOutputStream result = new java.io.ByteArrayOutputStream();
+        result.write(0xA4);
+        result.write(0x01); result.write(0x03); // kty: RSA
+        result.write(0x03); result.write(0x39); result.write(0x01); result.write(0x00); // alg: RS256 (-257)
+        result.write(0x20); writeCborByteString(result, modulus); // n
+        result.write(0x21); writeCborByteString(result, exponent); // e
+        return result.toByteArray();
+    }
+
+    private void writeCborByteString(java.io.ByteArrayOutputStream output, byte[] value) {
+        if (value.length < 24) {
+            output.write(0x40 | value.length);
+        } else if (value.length <= 255) {
+            output.write(0x58);
+            output.write(value.length);
+        } else {
+            output.write(0x59);
+            output.write((value.length >> 8) & 0xff);
+            output.write(value.length & 0xff);
+        }
+        output.writeBytes(value);
     }
 
     private void writeByteString(java.io.ByteArrayOutputStream output, byte[] value) {

@@ -22,6 +22,7 @@ import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 import decentralabs.blockchain.dto.auth.AuthResponse;
+import decentralabs.blockchain.dto.auth.AccessCodeRedeemRequest;
 import decentralabs.blockchain.dto.auth.CheckInResponse;
 import decentralabs.blockchain.dto.auth.InstitutionalCheckInRequest;
 import decentralabs.blockchain.dto.auth.ProviderAccessCredentialRequest;
@@ -35,7 +36,9 @@ import decentralabs.blockchain.exception.AccessAuthorizationDelegationException;
 import decentralabs.blockchain.exception.SamlAuthControllerAdvice;
 import decentralabs.blockchain.service.auth.InstitutionalCheckInService;
 import decentralabs.blockchain.service.auth.SamlAuthService;
+import decentralabs.blockchain.service.auth.AccessCodeService;
 import decentralabs.blockchain.service.auth.RemoteInstitutionalCheckInClient;
+import org.springframework.test.util.ReflectionTestUtils;
 
 /**
  * Unit tests for SamlAuthController.
@@ -50,6 +53,9 @@ class SamlAuthControllerTest {
     @Mock
     private InstitutionalCheckInService institutionalCheckInService;
 
+    @Mock
+    private AccessCodeService accessCodeService;
+
     @InjectMocks
     private SamlAuthController samlAuthController;
 
@@ -62,6 +68,98 @@ class SamlAuthControllerTest {
             .setControllerAdvice(new SamlAuthControllerAdvice())
             .build();
         objectMapper = new ObjectMapper();
+        ReflectionTestUtils.setField(
+            samlAuthController,
+            "accessCodeRedeemerCredentialsJson",
+            "{\"gateway.example\":\"redeemer-secret\"}"
+        );
+    }
+
+    @Test
+    void scopedRedeemerCanPrepareCommitAndReleaseAnAccessCode() throws Exception {
+        AccessCodeRedeemRequest request = new AccessCodeRedeemRequest();
+        request.setAccessCode("opaque-code");
+        request.setRedemptionHandle("redemption-handle");
+        when(accessCodeService.prepareRedeem("opaque-code", "gateway.example"))
+            .thenReturn(AuthResponse.opaqueAccess("code", "https://lab.example/fmu", "fmu", "lab-1"));
+
+        mockMvc.perform(post("/auth/access-code/redeem")
+                .header("X-Access-Code-Redeemer-Token", "redeemer-secret")
+                .header("X-Gateway-ID", "Gateway.Example")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(request)))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.accessCode").value("code"));
+        mockMvc.perform(post("/auth/access-code/redeem/commit")
+                .header("X-Access-Code-Redeemer-Token", "redeemer-secret")
+                .header("X-Gateway-ID", "Gateway.Example")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(request)))
+            .andExpect(status().isNoContent());
+        mockMvc.perform(post("/auth/access-code/redeem/release")
+                .header("X-Access-Code-Redeemer-Token", "redeemer-secret")
+                .header("X-Gateway-ID", "Gateway.Example")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(request)))
+            .andExpect(status().isNoContent());
+
+        org.mockito.Mockito.verify(accessCodeService).prepareRedeem("opaque-code", "gateway.example");
+        org.mockito.Mockito.verify(accessCodeService).commitRedeem("opaque-code", "gateway.example", "redemption-handle");
+        org.mockito.Mockito.verify(accessCodeService).releaseRedeem("opaque-code", "gateway.example", "redemption-handle");
+    }
+
+    @Test
+    void accessCodeRedeemerRejectsMissingUnknownAndMisconfiguredCredentials() throws Exception {
+        AccessCodeRedeemRequest request = new AccessCodeRedeemRequest();
+        request.setAccessCode("opaque-code");
+        mockMvc.perform(post("/auth/access-code/redeem")
+                .header("X-Gateway-ID", "gateway.example")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(request)))
+            .andExpect(status().isForbidden());
+        mockMvc.perform(post("/auth/access-code/redeem")
+                .header("X-Access-Code-Redeemer-Token", "wrong-secret")
+                .header("X-Gateway-ID", "gateway.example")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(request)))
+            .andExpect(status().isForbidden());
+
+        ReflectionTestUtils.setField(samlAuthController, "accessCodeRedeemerCredentialsJson", "not-json");
+        mockMvc.perform(post("/auth/access-code/redeem")
+                .header("X-Access-Code-Redeemer-Token", "redeemer-secret")
+                .header("X-Gateway-ID", "gateway.example")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(request)))
+            .andExpect(status().isForbidden());
+
+        org.mockito.Mockito.verifyNoInteractions(accessCodeService);
+    }
+
+    @Test
+    void accessCodeRedeemerRejectsBlankPlaceholderAndUnconfiguredGatewayCredentials() throws Exception {
+        AccessCodeRedeemRequest request = new AccessCodeRedeemRequest();
+        request.setAccessCode("opaque-code");
+
+        ReflectionTestUtils.setField(samlAuthController, "accessCodeRedeemerCredentialsJson", "{\"gateway.example\":\"CHANGE_ME\"}");
+        mockMvc.perform(post("/auth/access-code/redeem")
+                .header("X-Access-Code-Redeemer-Token", "CHANGE_ME")
+                .header("X-Gateway-ID", "gateway.example")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(request)))
+            .andExpect(status().isForbidden());
+        mockMvc.perform(post("/auth/access-code/redeem")
+                .header("X-Access-Code-Redeemer-Token", "redeemer-secret")
+                .header("X-Gateway-ID", "unknown.example")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(request)))
+            .andExpect(status().isForbidden());
+        mockMvc.perform(post("/auth/access-code/redeem")
+                .header("X-Access-Code-Redeemer-Token", "redeemer-secret")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(request)))
+            .andExpect(status().isForbidden());
+
+        org.mockito.Mockito.verifyNoInteractions(accessCodeService);
     }
 
     @Nested

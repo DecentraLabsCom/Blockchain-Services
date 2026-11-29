@@ -1,7 +1,10 @@
 package decentralabs.blockchain.service.persistence;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -10,6 +13,7 @@ import static org.mockito.Mockito.when;
 
 import java.sql.Timestamp;
 import java.time.Instant;
+import java.util.List;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -291,5 +295,77 @@ class ReservationPersistenceServiceTest {
                 eq(null) // status
             );
         }
+    }
+
+    @Test
+    @DisplayName("Required lifecycle projection rejects incomplete records instead of swallowing them")
+    void requiredProjectionValidatesDatabaseAndLifecycleFields() {
+        when(jdbcTemplateProvider.getIfAvailable()).thenReturn(null);
+        ReservationPersistenceService withoutDatabase = new ReservationPersistenceService(jdbcTemplateProvider);
+        assertThatThrownBy(() -> withoutDatabase.upsertReservationOrThrow(
+            TX_HASH, WALLET_ADDRESS, LAB_ID, START_TIME, END_TIME, STATUS
+        )).isInstanceOf(IllegalStateException.class).hasMessageContaining("database is not configured");
+
+        assertThatThrownBy(() -> service.upsertReservationOrThrow(null, WALLET_ADDRESS, LAB_ID, START_TIME, END_TIME, STATUS))
+            .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("key is required");
+        assertThatThrownBy(() -> service.upsertReservationOrThrow(TX_HASH, " ", LAB_ID, START_TIME, END_TIME, STATUS))
+            .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("wallet is required");
+        assertThatThrownBy(() -> service.upsertReservationOrThrow(TX_HASH, WALLET_ADDRESS, LAB_ID, null, END_TIME, STATUS))
+            .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("schedule, and status are required");
+        verify(jdbcTemplate, never()).update(anyString(), any(Object[].class));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    @DisplayName("Required lifecycle projection creates a user and persists its scheduled reservation")
+    void requiredProjectionCreatesUserBeforeWritingReservation() {
+        when(jdbcTemplate.query(anyString(), any(PreparedStatementSetter.class), any(ResultSetExtractor.class)))
+            .thenReturn(null, 900L);
+
+        service.upsertReservationOrThrow(TX_HASH, WALLET_ADDRESS, LAB_ID, START_TIME, END_TIME, "PENDING");
+
+        verify(jdbcTemplate).update(
+            eq("INSERT INTO auth_users (wallet_address, created_at, updated_at, is_active) VALUES (?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, TRUE)"),
+            eq(WALLET_ADDRESS)
+        );
+        verify(jdbcTemplate).update(
+            anyString(), eq(TX_HASH), eq(900L), eq(WALLET_ADDRESS), eq(LAB_ID),
+            eq(Timestamp.from(START_TIME)), eq(Timestamp.from(END_TIME)), eq("PENDING")
+        );
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void requiredProjectionFailsIfCreatedUserCannotBeResolved() {
+        when(jdbcTemplate.query(anyString(), any(PreparedStatementSetter.class), any(ResultSetExtractor.class)))
+            .thenReturn(null, (Long) null);
+
+        assertThatThrownBy(() -> service.upsertReservationOrThrow(
+            TX_HASH, WALLET_ADDRESS, LAB_ID, START_TIME, END_TIME, STATUS
+        )).isInstanceOf(IllegalStateException.class).hasMessageContaining("Could not resolve auth user");
+        verify(jdbcTemplate).update(
+            eq("INSERT INTO auth_users (wallet_address, created_at, updated_at, is_active) VALUES (?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, TRUE)"),
+            eq(WALLET_ADDRESS)
+        );
+        verify(jdbcTemplate, never()).update(contains("INSERT INTO lab_reservations"), any(Object[].class));
+    }
+
+    @Test
+    void pendingReservationQueryValidatesInputsAndReturnsOldestKeys() {
+        assertThat(service.findPendingReservationKeys(null, 5)).isEmpty();
+        assertThat(service.findPendingReservationKeys(START_TIME, 0)).isEmpty();
+        when(jdbcTemplate.queryForList(anyString(), eq(String.class), any(Timestamp.class), eq(5)))
+            .thenReturn(List.of("0xoldest", "0xnext"));
+
+        assertThat(service.findPendingReservationKeys(START_TIME, 5)).containsExactly("0xoldest", "0xnext");
+        verify(jdbcTemplate).queryForList(anyString(), eq(String.class), eq(Timestamp.from(START_TIME)), eq(5));
+    }
+
+    @Test
+    void missingReservationsTableKeepsPendingQueryBestEffort() {
+        when(jdbcTemplate.queryForList(anyString(), eq(String.class), any(Timestamp.class), eq(5)))
+            .thenThrow(new DataAccessException("lab_reservations is not installed") {});
+
+        assertThat(service.findPendingReservationKeys(START_TIME, 5)).isEmpty();
     }
 }

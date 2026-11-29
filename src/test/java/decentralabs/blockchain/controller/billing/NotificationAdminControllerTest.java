@@ -1,7 +1,10 @@
 package decentralabs.blockchain.controller.billing;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.lenient;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -21,7 +24,10 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
+import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.web.servlet.HandlerInterceptor;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
@@ -36,6 +42,7 @@ import decentralabs.blockchain.notification.MailDriver;
 import decentralabs.blockchain.notification.MailSendResult;
 import decentralabs.blockchain.notification.MailSenderAdapter;
 import decentralabs.blockchain.notification.MailSenderFactory;
+import decentralabs.blockchain.notification.NotificationMessage;
 import decentralabs.blockchain.notification.NotificationConfigService;
 import decentralabs.blockchain.notification.NotificationProperties;
 import decentralabs.blockchain.notification.NotificationUpdateRequest;
@@ -310,6 +317,93 @@ class NotificationAdminControllerTest {
                 .andExpect(status().isInternalServerError())
                 .andExpect(jsonPath("$.success").value(false));
         }
+    }
+
+    @Test
+    void sendNotificationUsesGatewayDefaultsWhenTheCallerOmitsRecipients() {
+        NotificationProperties.Mail mail = new NotificationProperties.Mail();
+        mail.setEnabled(true);
+        mail.setDefaultTo(List.of("lab-manager@example.com"));
+        when(notificationConfigService.getMailConfig("gateway.example")).thenReturn(mail);
+        when(notificationConfigService.validateMailConfig("gateway.example")).thenReturn(Collections.emptyList());
+        MailSenderAdapter sender = mock(MailSenderAdapter.class);
+        when(mailSenderFactory.resolve(mail)).thenReturn(sender);
+        when(sender.send(any())).thenReturn(MailSendResult.sent());
+
+        ResponseEntity<?> response = notificationAdminController.sendNotification(
+            new NotificationMessage(List.of(), "Reservation", "Ready", "<p>Ready</p>", null, null),
+            new MockHttpServletRequest(),
+            LabAdminGatewayScope.forGateway("gateway.example")
+        );
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
+        org.mockito.ArgumentCaptor<NotificationMessage> message =
+            org.mockito.ArgumentCaptor.forClass(NotificationMessage.class);
+        verify(sender).send(message.capture());
+        assertThat(message.getValue().recipients()).containsExactly("lab-manager@example.com");
+        assertThat(message.getValue().subject()).isEqualTo("Reservation");
+    }
+
+    @Test
+    void sendNotificationRejectsDisabledMailAndMissingRecipientsWithoutSending() {
+        NotificationProperties.Mail disabled = new NotificationProperties.Mail();
+        disabled.setEnabled(false);
+        when(notificationConfigService.getMailConfig("gateway.example")).thenReturn(disabled);
+        ResponseEntity<?> disabledResponse = notificationAdminController.sendNotification(
+            new NotificationMessage(List.of("student@example.com"), "Test", "Body", null, null, null),
+            new MockHttpServletRequest(),
+            LabAdminGatewayScope.forGateway("gateway.example")
+        );
+        assertThat(disabledResponse.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+
+        NotificationProperties.Mail noRecipients = new NotificationProperties.Mail();
+        noRecipients.setEnabled(true);
+        noRecipients.setDefaultTo(Collections.emptyList());
+        when(notificationConfigService.getMailConfig("gateway.example")).thenReturn(noRecipients);
+        ResponseEntity<?> recipientResponse = notificationAdminController.sendNotification(
+            new NotificationMessage(null, "Test", "Body", null, null, null),
+            new MockHttpServletRequest(),
+            LabAdminGatewayScope.forGateway("gateway.example")
+        );
+
+        assertThat(recipientResponse.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+        org.mockito.Mockito.verifyNoInteractions(mailSenderFactory);
+    }
+
+    @Test
+    void sendNotificationRejectsInvalidMailConfigurationBeforeResolvingASender() {
+        NotificationProperties.Mail mail = new NotificationProperties.Mail();
+        mail.setEnabled(true);
+        when(notificationConfigService.getMailConfig("gateway.example")).thenReturn(mail);
+        when(notificationConfigService.validateMailConfig("gateway.example"))
+            .thenReturn(List.of("SMTP host is required"));
+
+        ResponseEntity<?> response = notificationAdminController.sendNotification(
+            new NotificationMessage(List.of("student@example.com"), "Test", "Body", null, null, null),
+            new MockHttpServletRequest(),
+            LabAdminGatewayScope.forGateway("gateway.example")
+        );
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+        org.mockito.Mockito.verifyNoInteractions(mailSenderFactory);
+    }
+
+    @Test
+    void sendNotificationDoesNotExposeUnexpectedTransportErrors() {
+        NotificationProperties.Mail mail = new NotificationProperties.Mail();
+        mail.setEnabled(true);
+        when(notificationConfigService.getMailConfig("gateway.example")).thenReturn(mail);
+        when(notificationConfigService.validateMailConfig("gateway.example")).thenReturn(Collections.emptyList());
+        when(mailSenderFactory.resolve(mail)).thenThrow(new IllegalStateException("private SMTP endpoint"));
+
+        ResponseEntity<?> response = notificationAdminController.sendNotification(
+            new NotificationMessage(List.of("student@example.com"), "Test", "Body", null, null, null),
+            new MockHttpServletRequest(),
+            LabAdminGatewayScope.forGateway("gateway.example")
+        );
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.INTERNAL_SERVER_ERROR);
+        assertThat(response.getBody().toString()).doesNotContain("private SMTP endpoint");
     }
 
     @Nested

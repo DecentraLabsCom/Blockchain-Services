@@ -226,6 +226,50 @@ class SessionStartedAttestationServiceTest {
         verify(institutionalWalletService, never()).getInstitutionalCredentials();
     }
 
+    @Test
+    void lookupMapsDurableAttestationFieldsAndDegradesWhenItsTableIsMissing() throws Exception {
+        SessionStartedAttestationService service = buildService(jdbcTemplate);
+        Timestamp startedAt = Timestamp.from(java.time.Instant.ofEpochSecond(1_700_010_000L));
+        when(jdbcTemplate.query(anyString(), anyAttestationEntryRowMapper(), eq("0xabc")))
+            .thenAnswer(invocation -> {
+                RowMapper<?> mapper = invocation.getArgument(1);
+                ResultSet rs = org.mockito.Mockito.mock(ResultSet.class);
+                when(rs.getString("reservation_key")).thenReturn("0xabc");
+                when(rs.getString("lab_id")).thenReturn("42");
+                when(rs.getString("puc_hash")).thenReturn("0x" + "1".repeat(64));
+                when(rs.getString("signer_address")).thenReturn("0xprovider");
+                when(rs.getString("gateway_id")).thenReturn("gateway-a");
+                when(rs.getString("session_id")).thenReturn("session-7");
+                when(rs.getString("access_type")).thenReturn("fmu");
+                when(rs.getTimestamp("started_at")).thenReturn(startedAt);
+                when(rs.getString("nonce")).thenReturn("0xnonce");
+                when(rs.getString("credential_hash")).thenReturn("credential-hash");
+                when(rs.getString("client_proof_hash")).thenReturn("client-proof");
+                when(rs.getString("digest")).thenReturn("0xdigest");
+                when(rs.getString("signature")).thenReturn("0xsignature");
+                when(rs.getString("credential_reference_type")).thenReturn("fmu_ticket_id");
+                when(rs.getString("credential_reference_id")).thenReturn("ticket-9");
+                return List.of(mapper.mapRow(rs, 0));
+            });
+        when(jdbcTemplate.query(anyString(), anyAttestationEntryRowMapper(), eq("0xbroken")))
+            .thenThrow(new org.springframework.jdbc.BadSqlGrammarException(
+                "attestation lookup", "SELECT", new java.sql.SQLException("table is not installed")
+            ));
+
+        var entries = service.findByReservationKey("0xabc");
+
+        org.assertj.core.api.Assertions.assertThat(entries).singleElement().satisfies(entry -> {
+            org.assertj.core.api.Assertions.assertThat(entry.reservationKey()).isEqualTo("0xabc");
+            org.assertj.core.api.Assertions.assertThat(entry.startedAt()).isEqualTo(1_700_010_000L);
+            org.assertj.core.api.Assertions.assertThat(entry.sessionId()).isEqualTo("session-7");
+            org.assertj.core.api.Assertions.assertThat(entry.credentialReferenceType()).isEqualTo("fmu_ticket_id");
+            org.assertj.core.api.Assertions.assertThat(entry.credentialReferenceId()).isEqualTo("ticket-9");
+        });
+        org.assertj.core.api.Assertions.assertThat(service.findByReservationKey("0xbroken")).isEmpty();
+        org.assertj.core.api.Assertions.assertThat(service.findByReservationKey(" ")).isEmpty();
+        verify(jdbcTemplate).query(contains("ORDER BY started_at ASC, id ASC"), anyAttestationEntryRowMapper(), eq("0xabc"));
+    }
+
     private SessionStartedAttestationService buildService(JdbcTemplate template) {
         when(jdbcTemplateProvider.getIfAvailable()).thenReturn(template);
         if (template != null) {
@@ -247,6 +291,10 @@ class SessionStartedAttestationServiceTest {
     }
 
     private RowMapper<?> anyAuditCredentialRowMapper() {
+        return ArgumentMatchers.<RowMapper<?>>any();
+    }
+
+    private RowMapper<?> anyAttestationEntryRowMapper() {
         return ArgumentMatchers.<RowMapper<?>>any();
     }
 }

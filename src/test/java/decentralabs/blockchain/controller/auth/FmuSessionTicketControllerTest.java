@@ -110,6 +110,32 @@ class FmuSessionTicketControllerTest {
         org.assertj.core.api.Assertions.assertThat(sessionTicketService.redeemCalls).isZero();
     }
 
+    @Test
+    void shouldReturnGenericServerErrorWhenIssuingFailsUnexpectedly() throws Exception {
+        sessionTicketService.issueException = new IllegalStateException("database secret");
+
+        mockMvc.perform(post("/auth/fmu/session-ticket/issue")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{}"))
+            .andExpect(status().isInternalServerError())
+            .andExpect(jsonPath("$.code").value("INTERNAL_ERROR"))
+            .andExpect(jsonPath("$.error").value("Internal server error"));
+    }
+
+    @Test
+    void shouldReturnGenericServerErrorWhenRedeemingFailsUnexpectedly() throws Exception {
+        sessionTicketService.redeemException = new IllegalStateException("database secret");
+        FmuSessionTicketRedeemRequest request = new FmuSessionTicketRedeemRequest();
+        request.setSessionTicket("st_test");
+
+        mockMvc.perform(post("/auth/fmu/session-ticket/redeem")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(request)))
+            .andExpect(status().isInternalServerError())
+            .andExpect(jsonPath("$.code").value("INTERNAL_ERROR"))
+            .andExpect(jsonPath("$.error").value("Internal server error"));
+    }
+
     private static final class StubFmuSessionTicketService extends FmuSessionTicketService {
 
         private FmuSessionTicketIssueResponse issueResponse;

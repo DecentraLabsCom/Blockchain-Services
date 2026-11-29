@@ -191,7 +191,7 @@ class InstitutionalCheckInServiceTest {
         assertThat(response.getReason()).isEqualTo("CHECKIN_CONTEXT_MISMATCH");
         assertThat(response.getTxHash()).isEqualTo(record.txHash());
         verify(outboxService).quarantineContextMismatch(record, CHAIN_ID, credentials.getAddress());
-        verify(outboxService, never()).restartTerminalFailure(anyLong());
+        verify(outboxService, never()).restartTerminalFailure(anyLong(), any());
         verify(outboxService, never()).claim(record.id());
         verifyNoInteractions(nonceDispatcher);
     }
@@ -273,14 +273,14 @@ class InstitutionalCheckInServiceTest {
         InstitutionalCheckInOutboxRecord restarted = queuedRecord();
         InstitutionalCheckInOutboxClaim claim = claim(restarted);
         when(outboxService.enqueueAccessGranted(any(), any(), any(), any(), any(), any())).thenReturn(failed);
-        when(outboxService.restartTerminalFailure(failed.id())).thenReturn(restarted);
+        when(outboxService.restartTerminalFailure(failed.id(), credentials.getAddress())).thenReturn(restarted);
         when(outboxService.claim(restarted.id())).thenReturn(claim);
         when(nonceDispatcher.dispatch(claim, false)).thenReturn(onChainResponse);
 
         CheckInResponse response = service.checkIn(request);
 
         assertThat(response).isSameAs(onChainResponse);
-        verify(outboxService).restartTerminalFailure(failed.id());
+        verify(outboxService).restartTerminalFailure(failed.id(), credentials.getAddress());
         verify(checkInOnChainService, never()).connectedChainId();
         verify(nonceDispatcher).dispatch(claim, false);
     }

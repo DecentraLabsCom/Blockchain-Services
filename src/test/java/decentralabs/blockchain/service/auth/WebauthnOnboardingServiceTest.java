@@ -19,6 +19,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.http.HttpStatus;
+import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.web.server.ResponseStatusException;
 
 @ExtendWith(MockitoExtension.class)
@@ -397,6 +399,44 @@ class WebauthnOnboardingServiceTest {
             () -> service.completeOnboarding(request));
         String message = ex.getReason() != null ? ex.getReason() : ex.getMessage();
         assertTrue(message.contains("Invalid or expired session"));
+    }
+
+    @Test
+    void statusPollingTracksPendingFailureAndExpiredSessions() throws Exception {
+        WebauthnOnboardingOptionsRequest request = new WebauthnOnboardingOptionsRequest();
+        request.setStableUserId("user@institution.edu");
+        request.setInstitutionId("institution.edu");
+        WebauthnOnboardingOptionsResponse options = service.generateOptions(request);
+
+        var pending = service.getStatus(options.getSessionId());
+        assertEquals("PENDING", pending.getStatus());
+        assertEquals("user@institution.edu", pending.getStableUserId());
+        assertEquals("institution.edu", pending.getInstitutionId());
+        assertEquals(options.getChallenge(), service.getSessionOptions(options.getSessionId()).getChallenge());
+
+        assertThrows(ResponseStatusException.class, () -> service.completeOnboarding(
+            completeRequest(options, BASE64URL_ENCODER.encodeToString("credential".getBytes(StandardCharsets.UTF_8)),
+                createMinimalAttestationObject())
+        ));
+        var failed = service.getStatus(options.getSessionId());
+        assertEquals("FAILED", failed.getStatus());
+        assertNotNull(failed.getError());
+        assertNotNull(failed.getCompletedAt());
+
+        setField("completedSessionTtlSeconds", -1L);
+        ReflectionTestUtils.invokeMethod(service, "cleanupExpiredSessions");
+        ResponseStatusException completedExpired = assertThrows(ResponseStatusException.class,
+            () -> service.getStatus(options.getSessionId()));
+        assertEquals(HttpStatus.NOT_FOUND, completedExpired.getStatusCode());
+
+        setField("sessionTtlSeconds", -1L);
+        WebauthnOnboardingOptionsResponse expiredOptions = service.generateOptions(request);
+        ResponseStatusException expired = assertThrows(ResponseStatusException.class,
+            () -> service.getSessionOptions(expiredOptions.getSessionId()));
+        assertEquals(HttpStatus.GONE, expired.getStatusCode());
+        ResponseStatusException unknownAfterCleanup = assertThrows(ResponseStatusException.class,
+            () -> service.getStatus(expiredOptions.getSessionId()));
+        assertEquals(HttpStatus.NOT_FOUND, unknownAfterCleanup.getStatusCode());
     }
 
     /**

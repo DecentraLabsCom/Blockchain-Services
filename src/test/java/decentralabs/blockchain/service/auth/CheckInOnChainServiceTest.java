@@ -281,6 +281,57 @@ class CheckInOnChainServiceTest {
     }
 
     @Test
+    void rawBroadcastTreatsAnAlreadyKnownTransactionAsAcceptedAndReturnsItsDeterministicHash() throws Exception {
+        String rawTransaction = "0x01";
+        when(walletService.getWeb3jInstance()).thenReturn(web3j);
+        @SuppressWarnings("unchecked")
+        Request<?, EthSendTransaction> request = (Request<?, EthSendTransaction>) mock(Request.class);
+        org.mockito.Mockito.doReturn(request).when(web3j).ethSendRawTransaction(rawTransaction);
+        EthSendTransaction response = mock(EthSendTransaction.class);
+        org.web3j.protocol.core.Response.Error alreadyKnown = mock(org.web3j.protocol.core.Response.Error.class);
+        when(request.send()).thenReturn(response);
+        when(response.hasError()).thenReturn(true);
+        when(response.getError()).thenReturn(alreadyKnown);
+        when(alreadyKnown.getMessage()).thenReturn("already known");
+        when(response.getTransactionHash()).thenReturn(null);
+
+        assertThat(service.broadcastSignedRawTransaction(rawTransaction)).isEqualTo(Hash.sha3(rawTransaction));
+    }
+
+    @Test
+    void rawBroadcastRejectsNodeHashMismatchAndWrapsIoFailure() throws Exception {
+        String rawTransaction = "0x0203";
+        when(walletService.getWeb3jInstance()).thenReturn(web3j);
+        @SuppressWarnings("unchecked")
+        Request<?, EthSendTransaction> request = (Request<?, EthSendTransaction>) mock(Request.class);
+        org.mockito.Mockito.doReturn(request).when(web3j).ethSendRawTransaction(rawTransaction);
+        EthSendTransaction response = mock(EthSendTransaction.class);
+        when(request.send()).thenReturn(response);
+        when(response.hasError()).thenReturn(false);
+        when(response.getTransactionHash()).thenReturn("0x" + "11".repeat(32));
+        assertThatThrownBy(() -> service.broadcastSignedRawTransaction(rawTransaction))
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessageContaining("different from the signed transaction");
+
+        when(request.send()).thenThrow(new IOException("rpc unavailable"));
+        assertThatThrownBy(() -> service.broadcastSignedRawTransaction(rawTransaction))
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessageContaining("Failed to broadcast signed check-in transaction");
+    }
+
+    @Test
+    void walletAndChainDiagnosticsReturnValidatedRpcState() throws Exception {
+        when(walletService.getWeb3jInstance()).thenReturn(web3j);
+        stubNonceChecks(BigInteger.valueOf(11), BigInteger.valueOf(9));
+        stubChainId(11155111L);
+        when(institutionalWalletService.getInstitutionalCredentials()).thenReturn(credentials);
+
+        assertThat(service.pendingNonce(credentials.getAddress())).isEqualTo(BigInteger.valueOf(11));
+        assertThat(service.connectedChainId()).isEqualTo(BigInteger.valueOf(11155111));
+        assertThat(service.activeWalletAddress()).isEqualTo(credentials.getAddress());
+    }
+
+    @Test
     void helpers_coverBytes32HashAndGweiConversions() {
         assertThat((BigInteger) ReflectionTestUtils.invokeMethod(service, "toWei", BigInteger.valueOf(2)))
             .isEqualTo(new BigInteger("2000000000"));
@@ -357,6 +408,157 @@ class CheckInOnChainServiceTest {
             .isInstanceOf(IllegalStateException.class)
             .hasMessageContaining("Failed to inspect access authorization transaction visibility")
             .hasRootCauseMessage("RPC returned an error while reading transaction visibility: upstream unavailable");
+    }
+
+    @Test
+    void synchronousSubmissionStopsAfterConfiguredReceiptPollsWhenTransactionStaysPending() throws Exception {
+        when(institutionalWalletService.getInstitutionalCredentials()).thenReturn(credentials);
+        when(walletService.getWeb3jInstance()).thenReturn(web3j);
+        stubChainId(11155111L);
+        stubNonceChecks(BigInteger.ONE, BigInteger.ONE);
+
+        EthSendTransaction sent = mock(EthSendTransaction.class);
+        when(sent.getTransactionHash()).thenReturn("0xnever-mined");
+        when(sent.hasError()).thenReturn(false);
+        @SuppressWarnings("unchecked")
+        Request<?, EthGetTransactionReceipt> receiptRequest = (Request<?, EthGetTransactionReceipt>) mock(Request.class);
+        EthGetTransactionReceipt pendingReceipt = mock(EthGetTransactionReceipt.class);
+        org.mockito.Mockito.doReturn(receiptRequest).when(web3j).ethGetTransactionReceipt("0xnever-mined");
+        when(receiptRequest.send()).thenReturn(pendingReceipt);
+        when(pendingReceipt.getTransactionReceipt()).thenReturn(java.util.Optional.empty());
+
+        try (MockedConstruction<PendingNonceFastRawTransactionManager> ignored =
+                 mockConstruction(PendingNonceFastRawTransactionManager.class, (mock, context) ->
+                     when(mock.sendTransaction(any(), any(), any(), any(), any())).thenReturn(sent))) {
+            assertThatThrownBy(() -> service.submitSignedCheckIn(
+                credentials.getAddress(), "0xabc", "0xdef", 1234L, "0x00"
+            )).isInstanceOf(IllegalStateException.class).hasMessageContaining("not confirmed after 3 receipt poll attempts");
+        }
+
+        verify(web3j, org.mockito.Mockito.times(3)).ethGetTransactionReceipt("0xnever-mined");
+    }
+
+    @Test
+    void synchronousSubmissionRejectsMinedRevertAndReceiptRpcFailure() throws Exception {
+        when(institutionalWalletService.getInstitutionalCredentials()).thenReturn(credentials);
+        when(walletService.getWeb3jInstance()).thenReturn(web3j);
+        stubChainId(11155111L);
+        stubNonceChecks(BigInteger.ONE, BigInteger.ONE);
+
+        EthSendTransaction sent = mock(EthSendTransaction.class);
+        when(sent.getTransactionHash()).thenReturn("0xmined-revert");
+        when(sent.hasError()).thenReturn(false);
+        @SuppressWarnings("unchecked")
+        Request<?, EthGetTransactionReceipt> receiptRequest = (Request<?, EthGetTransactionReceipt>) mock(Request.class);
+        EthGetTransactionReceipt minedResponse = mock(EthGetTransactionReceipt.class);
+        org.web3j.protocol.core.methods.response.TransactionReceipt reverted =
+            mock(org.web3j.protocol.core.methods.response.TransactionReceipt.class);
+        org.mockito.Mockito.doReturn(receiptRequest).when(web3j).ethGetTransactionReceipt("0xmined-revert");
+        when(receiptRequest.send()).thenReturn(minedResponse);
+        when(minedResponse.getTransactionReceipt()).thenReturn(java.util.Optional.of(reverted));
+        when(reverted.isStatusOK()).thenReturn(false);
+        when(reverted.getStatus()).thenReturn("0x0");
+
+        try (MockedConstruction<PendingNonceFastRawTransactionManager> ignored =
+                 mockConstruction(PendingNonceFastRawTransactionManager.class, (mock, context) ->
+                     when(mock.sendTransaction(any(), any(), any(), any(), any())).thenReturn(sent))) {
+            assertThatThrownBy(() -> service.submitSignedCheckIn(
+                credentials.getAddress(), "0xabc", "0xdef", 1234L, "0x00"
+            )).isInstanceOf(IllegalStateException.class).hasMessageContaining("mined but failed. Status: 0x0");
+        }
+
+        when(receiptRequest.send()).thenThrow(new IOException("receipt rpc unavailable"));
+        try (MockedConstruction<PendingNonceFastRawTransactionManager> ignored =
+                 mockConstruction(PendingNonceFastRawTransactionManager.class, (mock, context) ->
+                     when(mock.sendTransaction(any(), any(), any(), any(), any())).thenReturn(sent))) {
+            assertThatThrownBy(() -> service.submitSignedCheckIn(
+                credentials.getAddress(), "0xabc", "0xdef", 1234L, "0x00"
+            )).isInstanceOf(IllegalStateException.class).hasMessageContaining("Failed to confirm check-in transaction");
+        }
+    }
+
+    @Test
+    void bestEffortTransactionInspectionDefaultsToPendingForMalformedHash() {
+        assertThat(service.transactionState("not-a-hash"))
+            .isEqualTo(CheckInOnChainService.TransactionState.PENDING);
+        assertThatThrownBy(() -> service.transactionStateStrict("not-a-hash"))
+            .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("Invalid access authorization transaction hash");
+    }
+
+    @Test
+    void strictChainDiagnosticsClassifyReceiptAndMempoolStates() throws Exception {
+        when(walletService.getWeb3jInstance()).thenReturn(web3j);
+        String pendingHash = "0x" + "1".repeat(64);
+        String successHash = "0x" + "2".repeat(64);
+        String failedHash = "0x" + "3".repeat(64);
+
+        @SuppressWarnings("unchecked")
+        Request<?, EthGetTransactionReceipt> pendingRequest = (Request<?, EthGetTransactionReceipt>) mock(Request.class);
+        EthGetTransactionReceipt pendingResponse = mock(EthGetTransactionReceipt.class);
+        org.mockito.Mockito.doReturn(pendingRequest).when(web3j).ethGetTransactionReceipt(pendingHash);
+        when(pendingRequest.send()).thenReturn(pendingResponse);
+        when(pendingResponse.getTransactionReceipt()).thenReturn(java.util.Optional.empty());
+
+        @SuppressWarnings("unchecked")
+        Request<?, EthGetTransactionReceipt> successRequest = (Request<?, EthGetTransactionReceipt>) mock(Request.class);
+        EthGetTransactionReceipt successResponse = mock(EthGetTransactionReceipt.class);
+        org.web3j.protocol.core.methods.response.TransactionReceipt successReceipt =
+            mock(org.web3j.protocol.core.methods.response.TransactionReceipt.class);
+        org.mockito.Mockito.doReturn(successRequest).when(web3j).ethGetTransactionReceipt(successHash);
+        when(successRequest.send()).thenReturn(successResponse);
+        when(successResponse.getTransactionReceipt()).thenReturn(java.util.Optional.of(successReceipt));
+        when(successReceipt.isStatusOK()).thenReturn(true);
+
+        @SuppressWarnings("unchecked")
+        Request<?, EthGetTransactionReceipt> failedRequest = (Request<?, EthGetTransactionReceipt>) mock(Request.class);
+        EthGetTransactionReceipt failedResponse = mock(EthGetTransactionReceipt.class);
+        org.web3j.protocol.core.methods.response.TransactionReceipt failedReceipt =
+            mock(org.web3j.protocol.core.methods.response.TransactionReceipt.class);
+        org.mockito.Mockito.doReturn(failedRequest).when(web3j).ethGetTransactionReceipt(failedHash);
+        when(failedRequest.send()).thenReturn(failedResponse);
+        when(failedResponse.getTransactionReceipt()).thenReturn(java.util.Optional.of(failedReceipt));
+        when(failedReceipt.isStatusOK()).thenReturn(false);
+
+        assertThat(service.transactionStateStrict(pendingHash)).isEqualTo(CheckInOnChainService.TransactionState.PENDING);
+        assertThat(service.transactionStateStrict(successHash)).isEqualTo(CheckInOnChainService.TransactionState.SUCCEEDED);
+        assertThat(service.transactionStateStrict(failedHash)).isEqualTo(CheckInOnChainService.TransactionState.FAILED);
+
+        String visibleHash = "0x" + "4".repeat(64);
+        @SuppressWarnings("unchecked")
+        Request<?, EthTransaction> visibleRequest = (Request<?, EthTransaction>) mock(Request.class);
+        EthTransaction visibleResponse = mock(EthTransaction.class);
+        org.mockito.Mockito.doReturn(visibleRequest).when(web3j).ethGetTransactionByHash(visibleHash);
+        when(visibleRequest.send()).thenReturn(visibleResponse);
+        when(visibleResponse.getTransaction()).thenReturn(java.util.Optional.of(mock(org.web3j.protocol.core.methods.response.Transaction.class)));
+
+        assertThat(service.transactionVisible(visibleHash)).isTrue();
+    }
+
+    @Test
+    void walletDiagnosticsFailClearlyWhenRpcOmitsNonceChainOrSigner() throws Exception {
+        when(walletService.getWeb3jInstance()).thenReturn(web3j);
+        @SuppressWarnings("unchecked")
+        Request<?, EthGetTransactionCount> nonceRequest = (Request<?, EthGetTransactionCount>) mock(Request.class);
+        EthGetTransactionCount nonceWithoutValue = mock(EthGetTransactionCount.class);
+        org.mockito.Mockito.doReturn(nonceRequest).when(web3j).ethGetTransactionCount(
+            "0xwallet", DefaultBlockParameterName.PENDING
+        );
+        when(nonceRequest.send()).thenReturn(nonceWithoutValue);
+        when(nonceWithoutValue.getTransactionCount()).thenReturn(null);
+
+        @SuppressWarnings("unchecked")
+        Request<?, EthChainId> chainIdRequest = (Request<?, EthChainId>) mock(Request.class);
+        EthChainId chainWithoutValue = mock(EthChainId.class);
+        org.mockito.Mockito.doReturn(chainIdRequest).when(web3j).ethChainId();
+        when(chainIdRequest.send()).thenReturn(chainWithoutValue);
+        when(chainWithoutValue.getChainId()).thenReturn(null);
+
+        assertThatThrownBy(() -> service.pendingNonce("0xwallet"))
+            .isInstanceOf(IllegalStateException.class).hasMessageContaining("Failed to read pending nonce");
+        assertThatThrownBy(service::connectedChainId)
+            .isInstanceOf(IllegalStateException.class).hasMessageContaining("Failed to resolve check-in publication chainId");
+        assertThatThrownBy(service::activeWalletAddress)
+            .isInstanceOf(IllegalStateException.class).hasMessageContaining("wallet is not available");
     }
 
     private void stubNonceChecks(BigInteger pendingNonce, BigInteger latestNonce) throws Exception {

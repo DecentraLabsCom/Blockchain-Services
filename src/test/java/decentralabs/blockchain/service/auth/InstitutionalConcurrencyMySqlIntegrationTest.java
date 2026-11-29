@@ -15,6 +15,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
@@ -80,6 +81,7 @@ class InstitutionalConcurrencyMySqlIntegrationTest {
         jdbcTemplate.execute("SET FOREIGN_KEY_CHECKS = 0");
         jdbcTemplate.update("DELETE FROM lab_access_codes");
         jdbcTemplate.update("DELETE FROM access_authorization_provisioning");
+        jdbcTemplate.update("DELETE FROM institutional_checkin_outbox_hash_history");
         jdbcTemplate.update("DELETE FROM institutional_checkin_outbox");
         jdbcTemplate.update("DELETE FROM institutional_wallet_nonce");
         jdbcTemplate.update("DELETE FROM session_started_attestations");
@@ -137,6 +139,131 @@ class InstitutionalConcurrencyMySqlIntegrationTest {
         assertThat(existing.status()).isEqualTo("SUBMITTED");
         assertThat(existing.nonce()).isEqualTo(BigInteger.valueOf(45));
         assertThat(existing.txHash()).isEqualTo("0xtx");
+    }
+
+    @Test
+    void aLateReceiptForTheOriginalCheckInCanCloseAnUncertainReplacement() {
+        String signer = "0x" + "d".repeat(40);
+        String firstHash = "0x" + "a".repeat(64);
+        String replacementHash = "0x" + "b".repeat(64);
+        BigInteger nonce = BigInteger.valueOf(125);
+        BigInteger originalGas = BigInteger.valueOf(10_000_000_000L);
+        BigInteger replacementGas = BigInteger.valueOf(12_000_000_000L);
+        var sender = outboxService();
+        var reconciler = outboxService();
+        var queued = sender.enqueueAccessGranted("0xreplacement", "42", signer, signer, "0xpuc", "session");
+
+        var claim = sender.claim(queued.id());
+        assertThat(sender.markNonceReserved(claim, signer, CHAIN_ID, nonce)).isTrue();
+        var reserved = sender.findClaimed(claim);
+        transactions.executeWithoutResult(ignored -> sender.markPrepared(claim, reserved,
+            new InstitutionalWalletTransactionDispatcher.PreparedTransaction("0x01", firstHash, originalGas)
+        ));
+        assertThat(sender.markSubmittedAfterPreparation(claim, reserved, firstHash)).isTrue();
+        var submitted = reconciler.findSubmitted(CHAIN_ID, signer.toUpperCase(Locale.ROOT), Instant.now(), 10).getFirst();
+        assertThat(submitted.nonce()).isEqualTo(nonce);
+        assertThat(submitted.txHash()).isEqualTo(firstHash);
+        assertThat(submitted.originalGasPrice()).isEqualTo(originalGas);
+
+        Instant due = jdbcTemplate.queryForObject("SELECT CURRENT_TIMESTAMP", Timestamp.class).toInstant().minusSeconds(1);
+        assertThat(reconciler.markReplacementPending(submitted, 1, due, "original receipt delayed")).isTrue();
+        assertThat(sender.markSubmittedMinedSuccess(submitted)).isFalse();
+        var replacementClaim = sender.claim(queued.id());
+        var pending = sender.findClaimed(replacementClaim);
+        transactions.executeWithoutResult(ignored -> sender.markPrepared(replacementClaim, pending,
+            new InstitutionalWalletTransactionDispatcher.PreparedTransaction("0x02", replacementHash, replacementGas)
+        ));
+        assertThat(sender.markBroadcastUncertain(replacementClaim, 1, "broadcast timed out")).isTrue();
+        assertThat(sender.markSubmittedAfterPreparation(replacementClaim, pending, replacementHash)).isFalse();
+
+        assertThat(reconciler.findSubmitted(CHAIN_ID, signer, Instant.now(), 10)).isEmpty();
+        assertThat(reconciler.findStuckUnknown(CHAIN_ID.add(BigInteger.ONE), signer, 10)).isEmpty();
+        var uncertain = reconciler.findStuckUnknown(CHAIN_ID, signer, 10).getFirst();
+        assertThat(uncertain.txHash()).isEqualTo(replacementHash);
+        assertThat(uncertain.signedRawTransaction()).isEqualTo("0x02");
+        assertThat(uncertain.nonce()).isEqualTo(nonce);
+        assertThat(uncertain.originalGasPrice()).isEqualTo(originalGas);
+        assertThat(uncertain.currentGasPrice()).isEqualTo(replacementGas);
+        assertThat(reconciler.findReplacedHashes(queued.id(), queued.generation())).containsExactly(firstHash);
+
+        assertThat(reconciler.markUnknownMinedSuccess(uncertain, firstHash)).isTrue();
+        assertThat(sender.markUnknownRebroadcast(uncertain, replacementHash)).isFalse();
+        var mined = sender.findById(queued.id());
+        assertThat(mined.status()).isEqualTo("MINED_SUCCESS");
+        assertThat(mined.txHash()).isEqualTo(firstHash);
+        assertThat(mined.generation()).isEqualTo(queued.generation());
+        assertThat(reconciler.findStuckUnknown(CHAIN_ID, signer, 10)).isEmpty();
+    }
+
+    @Test
+    void restartingAMinedFailureClearsConsumedTransactionMaterialAndFencesItsReceipt() {
+        String signer = "0x" + "5".repeat(40);
+        String activeSigner = "0x" + "6".repeat(40);
+        String hash = "0x" + "c".repeat(64);
+        var service = outboxService();
+        var queued = service.enqueueAccessGranted("0xreverted", "42", signer, signer, "0xpuc", "session");
+        var claim = service.claim(queued.id());
+        assertThat(service.markNonceReserved(claim, signer, CHAIN_ID, BigInteger.valueOf(512))).isTrue();
+        var reserved = service.findClaimed(claim);
+        transactions.executeWithoutResult(ignored -> service.markPrepared(claim, reserved,
+            new InstitutionalWalletTransactionDispatcher.PreparedTransaction("0x03", hash, BigInteger.valueOf(42))
+        ));
+        assertThat(service.markBroadcastUncertain(claim, 2, "RPC disconnected")).isTrue();
+        var unknown = service.findById(queued.id());
+        assertThat(service.markUnknownVisibleSubmitted(unknown)).isTrue();
+        var submitted = service.findById(queued.id());
+        assertThat(service.markSubmittedMinedFailed(submitted, hash, "execution reverted")).isTrue();
+        assertThat(service.findById(queued.id()).status()).isEqualTo("MINED_FAILED");
+
+        var restarted = service.restartTerminalFailure(queued.id(), activeSigner);
+        assertThat(restarted.generation()).isEqualTo(queued.generation() + 1);
+        assertThat(restarted.status()).isEqualTo("PENDING");
+        assertThat(restarted.walletAddress()).isEqualTo(activeSigner);
+        assertThat(restarted.attempts()).isZero();
+        assertThat(restarted.nonce()).isNull();
+        assertThat(restarted.chainId()).isNull();
+        assertThat(restarted.txHash()).isNull();
+        assertThat(restarted.signedRawTransaction()).isNull();
+        assertThat(restarted.originalGasPrice()).isNull();
+        assertThat(restarted.currentGasPrice()).isNull();
+        assertThat(restarted.submittedAt()).isNull();
+        assertThat(service.markSubmittedMinedSuccess(submitted)).isFalse();
+        assertThat(service.restartTerminalFailure(queued.id(), activeSigner).generation()).isEqualTo(restarted.generation());
+        Instant now = jdbcTemplate.queryForObject("SELECT CURRENT_TIMESTAMP", Timestamp.class).toInstant();
+        var dueForOldSigner = service.findDue(CHAIN_ID, signer, now, 10);
+        var dueForActiveSigner = service.findDue(CHAIN_ID, activeSigner, now, 10);
+        assertThat(dueForOldSigner).isEmpty();
+        assertThat(dueForActiveSigner).hasSize(1);
+        assertThat(dueForActiveSigner.getFirst().id()).isEqualTo(queued.id());
+    }
+
+    @Test
+    void preBroadcastFailureKeepsItsReservedNonceAndSignedTransactionWhenRetried() {
+        String originalSigner = "0x" + "7".repeat(40);
+        String activeSigner = "0x" + "8".repeat(40);
+        String hash = "0x" + "d".repeat(64);
+        BigInteger nonce = BigInteger.valueOf(37);
+        BigInteger gas = BigInteger.valueOf(41);
+        var service = outboxService();
+        var queued = service.enqueueAccessGranted("0xexpired-retry", "42", originalSigner, originalSigner, "0xpuc", "session");
+        var claim = service.claim(queued.id());
+        assertThat(service.markNonceReserved(claim, originalSigner, CHAIN_ID, nonce)).isTrue();
+        var reserved = service.findClaimed(claim);
+        transactions.executeWithoutResult(ignored -> service.markPrepared(claim, reserved,
+            new InstitutionalWalletTransactionDispatcher.PreparedTransaction("0x04", hash, gas)
+        ));
+        assertThat(service.markFailed(claim, 2, "Retry budget exhausted before broadcast")).isTrue();
+
+        var restarted = service.restartTerminalFailure(queued.id(), activeSigner);
+        assertThat(restarted.status()).isEqualTo("PENDING");
+        assertThat(restarted.generation()).isEqualTo(queued.generation());
+        assertThat(restarted.walletAddress()).isEqualTo(originalSigner);
+        assertThat(restarted.chainId()).isEqualTo(CHAIN_ID);
+        assertThat(restarted.nonce()).isEqualTo(nonce);
+        assertThat(restarted.txHash()).isEqualTo(hash);
+        assertThat(restarted.signedRawTransaction()).isEqualTo("0x04");
+        assertThat(restarted.originalGasPrice()).isEqualTo(gas);
+        assertThat(restarted.currentGasPrice()).isEqualTo(gas);
     }
 
     @Test

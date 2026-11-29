@@ -203,6 +203,48 @@ class SessionStartedOnChainPublisherServiceTest {
     }
 
     @Test
+    void persistedSubmissionWithMinedSuccessIsFinalizedWithoutRebroadcast() throws Exception {
+        SessionStartedOnChainPublisherService service = buildService(jdbcTemplate);
+        String hash = "0x" + "6".repeat(64);
+        SessionStartedTransactionRecord persisted = mappedRecord(
+            "SUBMITTING", 2, "0xwallet", BigInteger.valueOf(47), hash,
+            Instant.now().minusSeconds(30), "0xf861-signed"
+        );
+        mockSubmittedQuery(List.of());
+        mockPendingQuery(persisted);
+        when(jdbcTemplate.update(anyString(), any(Object[].class))).thenReturn(1);
+        when(onChainClient.hasSessionStarted("0xabc")).thenReturn(false);
+        when(onChainClient.transactionStateStrict(hash)).thenReturn(SessionStartedOnChainClient.TransactionState.SUCCEEDED);
+
+        assertThat(service.publishPending(10)).isEqualTo(1);
+
+        verify(jdbcTemplate).update(contains("onchain_status = 'MINED_SUCCESS'"), any(Object[].class));
+        verify(onChainClient).transactionStateStrict(hash);
+        verify(transactionDispatcher, never()).rebroadcastPrepared(any());
+    }
+
+    @Test
+    void persistedSubmissionWithMinedFailureIsTerminalizedWithoutRebroadcast() throws Exception {
+        SessionStartedOnChainPublisherService service = buildService(jdbcTemplate);
+        String hash = "0x" + "7".repeat(64);
+        SessionStartedTransactionRecord persisted = mappedRecord(
+            "SUBMITTING", 2, "0xwallet", BigInteger.valueOf(48), hash,
+            Instant.now().minusSeconds(30), "0xf861-signed"
+        );
+        mockSubmittedQuery(List.of());
+        mockPendingQuery(persisted);
+        when(jdbcTemplate.update(anyString(), any(Object[].class))).thenReturn(1);
+        when(onChainClient.hasSessionStarted("0xabc")).thenReturn(false);
+        when(onChainClient.transactionStateStrict(hash)).thenReturn(SessionStartedOnChainClient.TransactionState.FAILED);
+
+        assertThat(service.publishPending(10)).isZero();
+
+        verify(jdbcTemplate).update(contains("onchain_status = 'MINED_FAILED'"), any(Object[].class));
+        verify(onChainClient).transactionStateStrict(hash);
+        verify(transactionDispatcher, never()).rebroadcastPrepared(any());
+    }
+
+    @Test
     void preparesAndBroadcastsARealSameNonceReplacementForAStalePendingAttestation() throws Exception {
         SessionStartedOnChainPublisherService service = buildService(jdbcTemplate);
         SessionStartedTransactionRecord replacement = mappedRecord(

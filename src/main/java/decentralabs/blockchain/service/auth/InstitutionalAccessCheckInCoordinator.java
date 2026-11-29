@@ -73,7 +73,7 @@ public class InstitutionalAccessCheckInCoordinator {
                 // MINED_FAILED is terminal evidence that the previous nonce was
                 // consumed by a reverted transaction. A new generation is safe
                 // even when the active signer or chain has since rotated.
-                record = outboxService.restartTerminalFailure(record.id());
+                record = outboxService.restartTerminalFailure(record.id(), configuredSigner);
             }
             if (outboxService.hasPersistedOnchainContext(record)) {
                 BigInteger activeChainId;
@@ -108,7 +108,7 @@ public class InstitutionalAccessCheckInCoordinator {
             if ("MINED_FAILED".equals(record.status()) || "FAILED".equals(record.status())) {
                 // This point is reached only after the provider has performed
                 // the full CONFIRMED/window validation for the new request.
-                record = outboxService.restartTerminalFailure(record.id());
+                record = outboxService.restartTerminalFailure(record.id(), configuredSigner);
             }
             return dispatchImmediately(record);
         }

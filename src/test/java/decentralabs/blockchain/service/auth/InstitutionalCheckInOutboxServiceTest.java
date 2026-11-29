@@ -63,10 +63,10 @@ class InstitutionalCheckInOutboxServiceTest {
             .thenReturn(record());
         InstitutionalCheckInOutboxService service = new InstitutionalCheckInOutboxService(provider);
 
-        service.restartTerminalFailure(7L);
+        service.restartTerminalFailure(7L, "0xsigner");
 
         ArgumentCaptor<String> sql = ArgumentCaptor.forClass(String.class);
-        verify(jdbcTemplate).update(sql.capture(), org.mockito.Mockito.eq(7L));
+        verify(jdbcTemplate).update(sql.capture(), org.mockito.Mockito.eq("0xsigner"), org.mockito.Mockito.eq(7L));
         assertThat(sql.getValue())
             .contains("status IN ('MINED_FAILED', 'FAILED')")
             .contains("tx_hash = CASE")

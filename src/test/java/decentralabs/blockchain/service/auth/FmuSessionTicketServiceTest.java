@@ -288,6 +288,46 @@ class FmuSessionTicketServiceTest {
             .isEqualTo("SESSION_TICKET_PERSISTENCE_UNAVAILABLE");
     }
 
+    @Test
+    void issueCopiesTheTrustedPerLabInputUpdateLimitIntoTheRedeemedTicket() {
+        long now = System.currentTimeMillis() / 1000;
+        Map<String, Object> claims = validClaims(now);
+        claims.put("fmuExecutionPolicy", Map.of("maxInputUpdatesPerWindow", 500));
+        when(jwtService.validateToken("booking-token")).thenReturn(true);
+        when(jwtService.extractAllClaims("booking-token")).thenReturn(claims);
+        FmuSessionTicketProperties policy = new FmuSessionTicketProperties();
+        policy.setMaxInputUpdatesPerWindowByLabJson("{\"42\": 12}");
+        policy.validate();
+        ReflectionTestUtils.setField(service, "executionPolicyProperties", policy);
+
+        var issued = service.issue("Bearer booking-token", null);
+        FmuSessionTicketRedeemRequest redeem = new FmuSessionTicketRedeemRequest();
+        redeem.setSessionTicket(issued.getSessionTicket());
+
+        var redeemed = service.redeem(redeem, "lab.example");
+
+        assertThat(redeemed.getClaims().get("fmuExecutionPolicy"))
+            .isEqualTo(Map.of("maxInputUpdatesPerWindow", 12));
+    }
+
+    @Test
+    void issueRejectsMalformedUntrustedFmuExecutionPolicyWhenApplyingConfiguredLimits() {
+        long now = System.currentTimeMillis() / 1000;
+        Map<String, Object> claims = validClaims(now);
+        claims.put("fmuExecutionPolicy", Map.of(7, "invalid-key"));
+        when(jwtService.validateToken("booking-token")).thenReturn(true);
+        when(jwtService.extractAllClaims("booking-token")).thenReturn(claims);
+        FmuSessionTicketProperties policy = new FmuSessionTicketProperties();
+        policy.setMaxInputUpdatesPerWindowByLabJson("{\"42\": 12}");
+        policy.validate();
+        ReflectionTestUtils.setField(service, "executionPolicyProperties", policy);
+
+        assertThatThrownBy(() -> service.issue("Bearer booking-token", null))
+            .isInstanceOf(SessionTicketException.class)
+            .extracting("code")
+            .isEqualTo("FORBIDDEN");
+    }
+
     private FmuSessionTicketService buildService(JdbcTemplate template) {
         when(jdbcTemplateProvider.getIfAvailable()).thenReturn(template);
         FmuSessionTicketService candidate = new FmuSessionTicketService(

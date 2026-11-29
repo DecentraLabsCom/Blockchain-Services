@@ -28,6 +28,8 @@ import javax.xml.transform.dom.DOMSource;
 import javax.xml.transform.stream.StreamResult;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.net.InetAddress;
+import java.net.Inet6Address;
 import java.io.StringWriter;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
@@ -43,6 +45,7 @@ import java.util.Base64;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.HashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import decentralabs.blockchain.util.PucHashUtil;
@@ -286,6 +289,94 @@ class SamlValidationServiceTest {
         assertThat(samlValidationService.isConfigured()).isFalse();
         assertThat(samlValidationService.configurationErrors())
                 .anyMatch(error -> error.contains("legacy"));
+    }
+
+    @Test
+    void invalidMetadataConfigurationProducesReadinessErrorsWithoutStartingNetworkFetches() {
+        Map<String, String> overrides = new HashMap<>();
+        overrides.put(null, null);
+        overrides.put("bad-entry", "not a url");
+        ReflectionTestUtils.setField(samlValidationService, "trustMode", "unknown-mode");
+        ReflectionTestUtils.setField(samlValidationService, "metadataUrlOverride", "not a url");
+        ReflectionTestUtils.setField(samlValidationService, "metadataOverrides", overrides);
+        ReflectionTestUtils.setField(samlValidationService, "metadataTlsProfiles", Map.of("issuer", "legacy"));
+        ReflectionTestUtils.setField(samlValidationService, "trustedIdps", Map.of("test", " "));
+
+        assertThat(samlValidationService.isConfigured()).isFalse();
+        assertThat(samlValidationService.configurationErrors())
+            .anyMatch(error -> error.contains("trust-mode"));
+        ReflectionTestUtils.setField(samlValidationService, "trustMode", "whitelist");
+        assertThat(samlValidationService.configurationErrors())
+            .anyMatch(error -> error.contains("global metadata override"))
+            .anyMatch(error -> error.contains("override issuer must not be blank"))
+            .anyMatch(error -> error.contains("unsupported TLS profile"))
+            .anyMatch(error -> error.contains("trusted IdP issuer must not be blank"));
+
+        samlValidationService.refreshMetadataSnapshotsNow();
+
+        assertThat(samlValidationService.metadataHealth())
+            .containsEntry("status", "DOWN")
+            .containsKey("configurationErrors");
+    }
+
+    @Test
+    void metadataUrlValidationRejectsProtocolsCredentialsFragmentsAndInternalDestinations() {
+        assertThatThrownBy(() -> ReflectionTestUtils.invokeMethod(
+            samlValidationService, "validateMetadataUrl", "http://idp.example/metadata"
+        )).hasMessageContaining("HTTPS");
+        assertThatThrownBy(() -> ReflectionTestUtils.invokeMethod(
+            samlValidationService, "validateMetadataUrl", "https://user:secret@idp.example/metadata"
+        )).hasMessageContaining("credentials or a fragment");
+        assertThatThrownBy(() -> ReflectionTestUtils.invokeMethod(
+            samlValidationService, "validateMetadataUrl", "https://idp.example/metadata#signing"
+        )).hasMessageContaining("credentials or a fragment");
+
+        for (String internalUrl : List.of(
+            "https://localhost/metadata",
+            "https://gateway.local/metadata",
+            "https://auth.internal/metadata",
+            "https://169.254.169.254/latest/meta-data"
+        )) {
+            assertThatThrownBy(() -> ReflectionTestUtils.invokeMethod(
+                samlValidationService, "validateMetadataUrl", internalUrl
+            )).as(internalUrl).hasMessageContaining("private/internal host");
+        }
+    }
+
+    @Test
+    void metadataUrlValidationRejectsReservedIpv4AndIpv6Destinations() throws Exception {
+        for (String address : List.of(
+            "0.1.2.3", "10.0.0.1", "100.64.0.1", "169.254.10.20", "172.16.0.1",
+            "192.0.0.1", "192.0.2.10", "192.31.196.1", "192.52.193.1", "192.88.99.1",
+            "192.168.1.1", "198.18.0.1", "198.51.100.10", "203.0.113.10", "240.0.0.1"
+        )) {
+            assertThatThrownBy(() -> ReflectionTestUtils.invokeMethod(
+                samlValidationService, "validateMetadataUrl", "https://" + address + "/metadata"
+            )).as(address).hasMessageContaining("private/internal IP address");
+        }
+
+        for (String address : List.of("fc00::1", "2001:db8::1")) {
+            boolean nonPublic = ReflectionTestUtils.invokeMethod(
+                samlValidationService, "isNonPublicAddress", InetAddress.getByName(address)
+            );
+            assertThat(nonPublic).as(address).isTrue();
+        }
+        byte[] mappedPublicIpv4 = new byte[16];
+        mappedPublicIpv4[10] = (byte) 0xff;
+        mappedPublicIpv4[11] = (byte) 0xff;
+        mappedPublicIpv4[12] = 8;
+        mappedPublicIpv4[13] = 8;
+        mappedPublicIpv4[14] = 8;
+        mappedPublicIpv4[15] = 8;
+        boolean mappedIsNonPublic = ReflectionTestUtils.invokeMethod(
+            samlValidationService, "isNonPublicAddress", Inet6Address.getByAddress(null, mappedPublicIpv4, -1)
+        );
+        assertThat(mappedIsNonPublic).isTrue();
+
+        boolean publicAddressIsNonPublic = ReflectionTestUtils.invokeMethod(
+            samlValidationService, "isNonPublicAddress", InetAddress.getByName("2606:4700:4700::1111")
+        );
+        assertThat(publicAddressIsNonPublic).isFalse();
     }
 
     @Test

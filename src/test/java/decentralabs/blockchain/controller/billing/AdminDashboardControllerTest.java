@@ -29,6 +29,7 @@ import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
 import decentralabs.blockchain.config.BackendOperatingMode;
 import decentralabs.blockchain.config.BackendOperatingModeConfiguration;
+import decentralabs.blockchain.dto.billing.InstitutionalUserFinancialStats;
 import decentralabs.blockchain.dto.wallet.NetworkInfo;
 import decentralabs.blockchain.dto.wallet.NetworkResponse;
 import decentralabs.blockchain.dto.wallet.PayoutRequestSimulationResult;
@@ -240,6 +241,64 @@ class AdminDashboardControllerTest {
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.success").value(false))
                 .andExpect(jsonPath("$.error").value("Institutional wallet not configured"));
+        }
+
+        @Test
+        void shouldMergeOnChainAndLocalTransactionsOnceThenSortAndPaginateTheCombinedHistory() throws Exception {
+            when(institutionalWalletService.getInstitutionalWalletAddress()).thenReturn(VALID_ADDRESS);
+            var shared = new InstitutionalAnalyticsService.TransactionRecord(
+                "0xshared", "ADMIN", "On-chain source", "3", 90, "success"
+            );
+            when(onChainAdminTransactionService.getRecentTransactions(VALID_ADDRESS, 7))
+                .thenReturn(List.of(shared, new InstitutionalAnalyticsService.TransactionRecord(
+                    "0xonchain", "MINT", "Credit issue", "9", 70, "success"
+                )));
+            when(institutionalAnalyticsService.getRecentTransactions(VALID_ADDRESS, 7))
+                .thenReturn(List.of(
+                    new InstitutionalAnalyticsService.TransactionRecord(
+                        "0xshared", "ADMIN", "Local duplicate", "99", 100, "success"
+                    ),
+                    new InstitutionalAnalyticsService.TransactionRecord(
+                        "0xlocal-newest", "PAYOUT", "Provider payout", "5", 110, "success"
+                    ),
+                    new InstitutionalAnalyticsService.TransactionRecord(
+                        "0xlocal-oldest", "ADMIN", "Old record", "1", 20, "success"
+                    )
+                ));
+
+            mockMvc.perform(get("/billing/admin/transactions").param("limit", "2"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.provider").value(VALID_ADDRESS))
+                .andExpect(jsonPath("$.hasMore").value(true))
+                .andExpect(jsonPath("$.transactions.length()").value(2))
+                .andExpect(jsonPath("$.transactions[0].hash").value("0xlocal-newest"))
+                .andExpect(jsonPath("$.transactions[1].description").value("On-chain source"));
+
+            mockMvc.perform(get("/billing/admin/transactions").param("limit", "2"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.transactions.length()").value(2));
+            verify(onChainAdminTransactionService, times(1)).getRecentTransactions(VALID_ADDRESS, 7);
+            verify(institutionalAnalyticsService, times(1)).getRecentTransactions(VALID_ADDRESS, 7);
+        }
+
+        @Test
+        void shouldClampTransactionLimitsAndHonorDisabledCache() throws Exception {
+            when(institutionalWalletService.getInstitutionalWalletAddress()).thenReturn(VALID_ADDRESS);
+            when(onChainAdminTransactionService.getRecentTransactions(VALID_ADDRESS, 50))
+                .thenReturn(Collections.emptyList());
+            when(institutionalAnalyticsService.getRecentTransactions(VALID_ADDRESS, 50))
+                .thenReturn(Collections.emptyList());
+            ReflectionTestUtils.setField(adminDashboardController, "recentTransactionsCacheTtlMs", 0L);
+
+            mockMvc.perform(get("/billing/admin/transactions").param("limit", "500"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.hasMore").value(false))
+                .andExpect(jsonPath("$.note").exists());
+            mockMvc.perform(get("/billing/admin/transactions").param("limit", "500"))
+                .andExpect(status().isOk());
+            verify(onChainAdminTransactionService, times(2)).getRecentTransactions(VALID_ADDRESS, 50);
+            verify(institutionalAnalyticsService, times(2)).getRecentTransactions(VALID_ADDRESS, 50);
         }
     }
 
@@ -555,6 +614,92 @@ class AdminDashboardControllerTest {
                 .andExpect(jsonPath("$.billingBalanceFormatted").value("2.5"))
                 .andExpect(jsonPath("$.periodStart").value(1_700_000_000L))
                 .andExpect(jsonPath("$.periodEnd").value(1_700_086_400L));
+        }
+
+        @Test
+        void shouldUseContractDefaultsWithoutWalletAndOmitProviderOnlyFieldsInLiteMode() throws Exception {
+            when(institutionalWalletService.getInstitutionalWalletAddress()).thenReturn("  ");
+            mockMvc.perform(get("/billing/admin/billing-info"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.walletConfigured").value(false))
+                .andExpect(jsonPath("$.periodDuration").value(10_368_000L))
+                .andExpect(jsonPath("$.periodStart").isEmpty())
+                .andExpect(jsonPath("$.billingBalance").value("0"));
+
+            when(institutionalWalletService.getInstitutionalWalletAddress()).thenReturn(VALID_ADDRESS);
+            when(operatingMode.operatingMode()).thenReturn(BackendOperatingMode.CONSUMER_ONLY);
+            when(walletService.getInstitutionalUserLimit(VALID_ADDRESS)).thenReturn(BigInteger.ZERO);
+            when(walletService.getInstitutionalSpendingPeriod(VALID_ADDRESS)).thenReturn(BigInteger.ZERO);
+            when(walletService.getTotalServiceCreditBalance(VALID_ADDRESS)).thenReturn(BigInteger.valueOf(2_500_000));
+
+            mockMvc.perform(get("/billing/admin/billing-info"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.walletConfigured").value(true))
+                .andExpect(jsonPath("$.userLimit").value("100000000"))
+                .andExpect(jsonPath("$.periodDuration").value(10_368_000L))
+                .andExpect(jsonPath("$.serviceCreditBalanceFormatted").value("0.25"))
+                .andExpect(jsonPath("$.billingBalance").doesNotExist());
+            verify(walletService, times(1)).getTotalServiceCreditBalance(VALID_ADDRESS);
+        }
+    }
+
+    @Nested
+    @DisplayName("Top Spenders Endpoint Tests")
+    class TopSpendersEndpointTests {
+
+        @Test
+        void shouldSortByRawSpendAndApplyTheRequestedLimitAfterFilteringMissingStats() throws Exception {
+            when(institutionalWalletService.getInstitutionalWalletAddress()).thenReturn(VALID_ADDRESS);
+            when(institutionalAnalyticsService.getKnownUsers(VALID_ADDRESS, 50)).thenReturn(List.of(
+                new InstitutionalAnalyticsService.UserActivity("small-spend", 200),
+                new InstitutionalAnalyticsService.UserActivity("not-recorded", 300),
+                new InstitutionalAnalyticsService.UserActivity("large-spend", 100)
+            ));
+            when(walletService.getInstitutionalUserFinancialStats(VALID_ADDRESS, "small-spend"))
+                .thenReturn(Optional.of(financialStats(90_000_001L, 75_000_000L, 100_000_000L)));
+            when(walletService.getInstitutionalUserFinancialStats(VALID_ADDRESS, "not-recorded"))
+                .thenReturn(Optional.empty());
+            when(walletService.getInstitutionalUserFinancialStats(VALID_ADDRESS, "large-spend"))
+                .thenReturn(Optional.of(financialStats(1_000_000_002L, 0L, 1_500_000_000L)));
+
+            mockMvc.perform(get("/billing/admin/top-spenders").param("limit", "1"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.provider").value(VALID_ADDRESS))
+                .andExpect(jsonPath("$.spenders.length()").value(1))
+                .andExpect(jsonPath("$.spenders[0].puc").value("large-spend"))
+                .andExpect(jsonPath("$.spenders[0].amountRaw").value("1000000002"))
+                .andExpect(jsonPath("$.spenders[0].amountLab").value("100.0000002"))
+                .andExpect(jsonPath("$.spenders[0].periodEnd").value(20L));
+        }
+
+        @Test
+        void shouldExplainBothKindsOfEmptySpendingHistory() throws Exception {
+            when(institutionalWalletService.getInstitutionalWalletAddress()).thenReturn(VALID_ADDRESS);
+            when(institutionalAnalyticsService.getKnownUsers(VALID_ADDRESS, 50)).thenReturn(Collections.emptyList());
+            mockMvc.perform(get("/billing/admin/top-spenders"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.spenders").isEmpty())
+                .andExpect(jsonPath("$.note").value("No institutional users have interacted yet."));
+
+            when(institutionalAnalyticsService.getKnownUsers(VALID_ADDRESS, 50))
+                .thenReturn(List.of(new InstitutionalAnalyticsService.UserActivity("user-without-spend", 300)));
+            when(walletService.getInstitutionalUserFinancialStats(VALID_ADDRESS, "user-without-spend"))
+                .thenReturn(Optional.empty());
+            mockMvc.perform(get("/billing/admin/top-spenders"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.spenders").isEmpty())
+                .andExpect(jsonPath("$.note").value("Users recorded but no on-chain spending detected for current period."));
+        }
+
+        private InstitutionalUserFinancialStats financialStats(long spent, long remaining, long limit) {
+            return InstitutionalUserFinancialStats.builder()
+                .currentPeriodSpent(BigInteger.valueOf(spent))
+                .remainingAllowance(BigInteger.valueOf(remaining))
+                .spendingLimit(BigInteger.valueOf(limit))
+                .periodStart(BigInteger.TEN)
+                .periodEnd(BigInteger.valueOf(20))
+                .build();
         }
     }
 

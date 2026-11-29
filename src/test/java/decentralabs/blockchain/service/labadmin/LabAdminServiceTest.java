@@ -3,11 +3,13 @@ package decentralabs.blockchain.service.labadmin;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
@@ -18,6 +20,7 @@ import decentralabs.blockchain.dto.health.LabMetadata;
 import decentralabs.blockchain.dto.labadmin.LabAdminReservation;
 import decentralabs.blockchain.dto.labadmin.LabAdminCancellationOption;
 import decentralabs.blockchain.dto.labadmin.LabAdminPublishRequest;
+import decentralabs.blockchain.security.LabAdminGatewayScope;
 import decentralabs.blockchain.service.BackendUrlResolver;
 import decentralabs.blockchain.service.guacamole.GuacamoleProvisioningService;
 import decentralabs.blockchain.service.health.LabMetadataService;
@@ -37,10 +40,19 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.mock.web.MockMultipartFile;
+import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.web.context.request.RequestContextHolder;
+import org.springframework.web.context.request.ServletRequestAttributes;
+import org.mockito.MockedStatic;
+import org.web3j.protocol.Web3j;
+import org.web3j.protocol.core.Request;
+import org.web3j.protocol.core.methods.response.EthGasPrice;
 import org.web3j.protocol.core.methods.response.Log;
 import org.web3j.protocol.core.methods.response.TransactionReceipt;
 import org.web3j.protocol.core.RemoteFunctionCall;
+import org.web3j.tx.TransactionManager;
+import org.web3j.tx.gas.ContractGasProvider;
 import org.web3j.utils.Numeric;
 
 class LabAdminServiceTest {
@@ -153,6 +165,140 @@ class LabAdminServiceTest {
     }
 
     @Test
+    void statusPublishesShallowFmuInventoryAndDoesNotProbeProviderWithoutAWallet() throws Exception {
+        Path fmuRoot = tempDir.resolve("fmu-data");
+        Files.createDirectories(fmuRoot.resolve("models"));
+        Files.createDirectories(fmuRoot.resolve("models/deep"));
+        Files.createDirectories(fmuRoot.resolve("models/deep/too-deep"));
+        Files.write(fmuRoot.resolve("models/Tank.FMU"), new byte[] {1, 2, 3});
+        Files.write(fmuRoot.resolve("models/readme.txt"), new byte[] {4});
+        Files.write(fmuRoot.resolve("models/deep/Clock.fmu"), new byte[] {5, 6});
+        Files.write(fmuRoot.resolve("models/deep/too-deep/Ignored.fmu"), new byte[] {7});
+        ReflectionTestUtils.setField(service, "fmuDataPath", fmuRoot.toString());
+        when(institutionalWalletService.isConfigured()).thenReturn(false);
+
+        Map<String, Object> status = service.status();
+
+        assertThat(status).containsEntry("success", true)
+            .containsEntry("walletConfigured", false)
+            .containsEntry("publicBaseUrl", "https://lab.example.edu")
+            .containsEntry("contentBaseUrl", "https://lab.example.edu/lab-content")
+            .containsEntry("recommendedRemoteAccessURI", "https://lab.example.edu/guacamole")
+            .containsEntry("recommendedFmuAccessURI", "https://lab.example.edu/fmu");
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> inventory = (List<Map<String, Object>>) status.get("fmuInventory");
+        assertThat(inventory).extracting(item -> item.get("fileName"))
+            .containsExactlyInAnyOrder("Tank.FMU", "Clock.fmu");
+        assertThat(inventory).filteredOn(item -> "Tank.FMU".equals(item.get("fileName")))
+            .singleElement()
+            .satisfies(item -> assertThat(item)
+                .containsEntry("relativePath", "models/Tank.FMU")
+                .containsEntry("size", 3L));
+        verify(walletService, never()).isLabProvider(any());
+    }
+
+    @Test
+    void statusReportsProviderRoleOnlyAfterAnInstitutionalWalletIsConfigured() {
+        String wallet = "0x1111111111111111111111111111111111111111";
+        when(institutionalWalletService.isConfigured()).thenReturn(true);
+        when(institutionalWalletService.getInstitutionalWalletAddress()).thenReturn(wallet);
+        when(walletService.isLabProvider(wallet)).thenReturn(true);
+
+        Map<String, Object> status = service.status();
+
+        assertThat(status).containsEntry("walletConfigured", true)
+            .containsEntry("providerAddress", wallet)
+            .containsEntry("isProvider", true);
+        verify(walletService).isLabProvider(wallet);
+    }
+
+    @Test
+    void writableContractUsesNetworkGasAndFallsBackAccordingToConfiguredStrategy() throws Exception {
+        String contractAddress = "0x00000000000000000000000000000000000000aa";
+        Web3j web3j = mock(Web3j.class);
+        TransactionManager transactionManager = mock(TransactionManager.class);
+        InstitutionalTxManagerProvider managerProvider = mock(InstitutionalTxManagerProvider.class);
+        when(walletService.getWeb3jInstance()).thenReturn(web3j);
+        when(managerProvider.get(eq(web3j), eq("gas-policy-check"))).thenReturn(transactionManager);
+        ReflectionTestUtils.setField(service, "txManagerProvider", managerProvider);
+        ReflectionTestUtils.setField(service, "contractAddress", contractAddress);
+        ReflectionTestUtils.setField(service, "contractGasLimit", BigInteger.valueOf(420_000));
+        ReflectionTestUtils.setField(service, "defaultGasPriceGwei", BigInteger.valueOf(3));
+
+        @SuppressWarnings("unchecked")
+        Request<?, EthGasPrice> request = (Request<?, EthGasPrice>) mock(Request.class);
+        @SuppressWarnings("unchecked")
+        Request<?, EthGasPrice> emptyRequest = (Request<?, EthGasPrice>) mock(Request.class);
+        EthGasPrice networkPrice = mock(EthGasPrice.class);
+        org.mockito.Mockito.doReturn(request, emptyRequest, request).when(web3j).ethGasPrice();
+        org.mockito.Mockito.doReturn(networkPrice).when(request).send();
+        org.mockito.Mockito.doReturn(null).when(emptyRequest).send();
+        when(networkPrice.getGasPrice()).thenReturn(BigInteger.valueOf(8_000_000_000L));
+
+        java.util.List<ContractGasProvider> observedGas = new java.util.ArrayList<>();
+        try (MockedStatic<Diamond> loader = org.mockito.Mockito.mockStatic(Diamond.class)) {
+            loader.when(() -> Diamond.load(eq(contractAddress), eq(web3j), any(TransactionManager.class),
+                any(ContractGasProvider.class))).thenAnswer(invocation -> {
+                    observedGas.add(invocation.getArgument(3));
+                    return mock(Diamond.class);
+                });
+
+            ReflectionTestUtils.setField(service, "gasPriceStrategy", "network");
+            service.loadWritableDiamond("gas-policy-check");
+            service.loadWritableDiamond("gas-policy-check");
+            ReflectionTestUtils.setField(service, "gasPriceStrategy", "fixed");
+            service.loadWritableDiamond("gas-policy-check");
+            ReflectionTestUtils.setField(service, "gasPriceStrategy", "unexpected");
+            service.loadWritableDiamond("gas-policy-check");
+
+            assertThat(observedGas).hasSize(4);
+            assertThat(observedGas.get(0).getGasPrice()).isEqualTo(BigInteger.valueOf(8_000_000_000L));
+            assertThat(observedGas.get(1).getGasPrice()).isEqualTo(BigInteger.valueOf(3_000_000_000L));
+            assertThat(observedGas.get(2).getGasPrice()).isEqualTo(BigInteger.valueOf(3_000_000_000L));
+            assertThat(observedGas.get(3).getGasPrice()).isEqualTo(BigInteger.valueOf(8_000_000_000L));
+            assertThat(observedGas.get(0).getGasLimit()).isEqualTo(BigInteger.valueOf(420_000));
+            verify(web3j, org.mockito.Mockito.times(3)).ethGasPrice();
+        }
+    }
+
+    @Test
+    void actionableReservationPagingRejectsMalformedAndForeignLabCursors() throws Exception {
+        String wallet = "0x1111111111111111111111111111111111111111";
+        BigInteger ownedLabId = BigInteger.valueOf(7);
+        when(institutionalWalletService.isConfigured()).thenReturn(true);
+        when(institutionalWalletService.getInstitutionalWalletAddress()).thenReturn(wallet);
+        when(walletService.isLabProvider(wallet)).thenReturn(true);
+        when(walletService.getLabsOwnedByProvider(wallet)).thenReturn(List.of(ownedLabId));
+        doReturn(mock(Diamond.class)).when(service).loadReadonlyDiamond();
+
+        assertThatThrownBy(() -> service.listActionableReservations(null, 0, 10, "%%%"))
+            .isInstanceOf(IllegalArgumentException.class).hasMessage("Invalid reservation cursor");
+
+        String foreignLabCursor = java.util.Base64.getUrlEncoder().withoutPadding()
+            .encodeToString("v1|99|0".getBytes(StandardCharsets.UTF_8));
+        assertThatThrownBy(() -> service.listActionableReservations(null, 0, 10, foreignLabCursor))
+            .isInstanceOf(IllegalArgumentException.class)
+            .hasMessage("Reservation cursor does not reference an owned lab");
+    }
+
+    @Test
+    void actionableReservationPagingRejectsNegativeOffsetsAndEmptyPages() throws Exception {
+        String wallet = "0x1111111111111111111111111111111111111111";
+        when(institutionalWalletService.isConfigured()).thenReturn(true);
+        when(institutionalWalletService.getInstitutionalWalletAddress()).thenReturn(wallet);
+        when(walletService.isLabProvider(wallet)).thenReturn(true);
+        when(walletService.getLabsOwnedByProvider(wallet)).thenReturn(List.of());
+        doReturn(mock(Diamond.class)).when(service).loadReadonlyDiamond();
+
+        assertThatThrownBy(() -> service.listActionableReservations(null, -1, 10, null))
+            .isInstanceOf(IllegalArgumentException.class)
+            .hasMessage("Reservation offset must be non-negative");
+        assertThatThrownBy(() -> service.listActionableReservations(null, 0, 0, null))
+            .isInstanceOf(IllegalArgumentException.class)
+            .hasMessage("Reservation limit must be positive");
+    }
+
+    @Test
     void saveAssetStoresImageUnderContentIdAndReturnsPublicUrl() throws Exception {
         MockMultipartFile file = new MockMultipartFile(
             "file",
@@ -167,6 +313,62 @@ class LabAdminServiceTest {
         assertThat(response.contentId()).isEqualTo("lab-demo");
         assertThat(response.url()).startsWith("https://lab.example.edu/lab-content/content/lab-demo/images/");
         assertThat(Files.exists(tempDir.resolve("lab-content").resolve(response.path().substring(1)))).isTrue();
+    }
+
+    @Test
+    void documentUploadSanitizesClientFilenameAndUsesPdfExtensionWhenMissing() throws Exception {
+        MockMultipartFile file = new MockMultipartFile(
+            "file", "../../proposal final", "application/pdf", "%PDF-1.7\nterms".getBytes(StandardCharsets.UTF_8)
+        );
+
+        var response = service.saveAsset("institution-policy", "doc", file);
+
+        assertThat(response.contentType()).isEqualTo("application/pdf");
+        assertThat(response.path()).matches("/content/institution-policy/docs/[0-9a-f-]{36}-proposal_final\\.pdf");
+        Path stored = tempDir.resolve("lab-content").resolve(response.path().substring(1));
+        assertThat(Files.readString(stored)).isEqualTo("%PDF-1.7\nterms");
+        assertThat(response.url()).isEqualTo("https://lab.example.edu/lab-content" + response.path());
+    }
+
+    @Test
+    void publicUrlDeletionRemovesOnlyTheUploadedAssetAndMissingDeleteIsReported() throws Exception {
+        MockMultipartFile file = new MockMultipartFile(
+            "file", "manual.pdf", "application/pdf", "%PDF".getBytes(StandardCharsets.UTF_8)
+        );
+        var uploaded = service.saveAsset("lab-demo", "document", file);
+
+        var deleted = service.deleteAsset(uploaded.url());
+
+        assertThat(deleted.success()).isTrue();
+        assertThat(deleted.deleted()).isTrue();
+        assertThat(deleted.path()).isEqualTo(uploaded.path());
+        assertThat(service.deleteAsset("lab-content" + uploaded.path()).deleted()).isFalse();
+    }
+
+    @Test
+    void contentDeliveryEnforcesTombstonesAndReturnsSafeFallbackTypes() throws Exception {
+        MockMultipartFile file = new MockMultipartFile(
+            "file", "manual.pdf", "application/pdf", "%PDF-1.7\nmanual".getBytes(StandardCharsets.UTF_8)
+        );
+        var uploaded = service.saveAsset("lab-demo", "docs", file);
+        String relativePath = uploaded.path().substring(1);
+
+        var resource = service.loadContentResource(relativePath);
+        assertThat(resource.exists()).isTrue();
+        assertThat(resource.getContentAsString(StandardCharsets.UTF_8)).isEqualTo("%PDF-1.7\nmanual");
+        assertThat(service.contentTypeFor(relativePath)).isNotBlank();
+        assertThat(service.contentTypeFor("../outside.txt")).isEqualTo("application/octet-stream");
+        assertThat(service.contentTypeFor("content/lab-demo/docs/missing.unrecognized-test-type"))
+            .isEqualTo("application/octet-stream");
+
+        var tombstone = tempDir.resolve("lab-content/content/lab-demo/.tombstone.json");
+        Files.writeString(tombstone, "{}", StandardCharsets.UTF_8);
+        assertThatThrownBy(() -> service.loadContentResource(relativePath))
+            .isInstanceOf(java.io.FileNotFoundException.class).hasMessage("Content not found");
+        assertThatThrownBy(() -> service.loadContentResource("../outside.txt"))
+            .isInstanceOf(IllegalArgumentException.class).hasMessage("Invalid content path");
+        assertThatThrownBy(() -> service.loadContentResource("content/lab-demo/docs/missing.pdf"))
+            .isInstanceOf(java.io.FileNotFoundException.class).hasMessage("Content not found");
     }
 
     @Test
@@ -603,6 +805,44 @@ class LabAdminServiceTest {
     }
 
     @Test
+    void ignoresForeignAndNonMintLogsWhenExtractingPublishedLabId() {
+        String contractAddress = "0x00000000000000000000000000000000000000aa";
+        String providerWallet = "0x1111111111111111111111111111111111111111";
+        String providerTopic = "0x" + "0".repeat(24) + providerWallet.substring(2);
+        String transferTopic = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
+        ReflectionTestUtils.setField(service, "contractAddress", contractAddress);
+
+        Log unrelatedContract = new Log();
+        unrelatedContract.setAddress("0x00000000000000000000000000000000000000bb");
+        unrelatedContract.setTopics(List.of(transferTopic, "0x" + "0".repeat(64), providerTopic, "0x2a"));
+        Log incomplete = new Log();
+        incomplete.setAddress(contractAddress);
+        incomplete.setTopics(List.of(transferTopic));
+        Log nonMintTransfer = new Log();
+        nonMintTransfer.setAddress(contractAddress);
+        nonMintTransfer.setTopics(List.of(
+            transferTopic,
+            "0x" + "0".repeat(63) + "1",
+            providerTopic,
+            "0x2a"
+        ));
+        Log transferToAnotherProvider = new Log();
+        transferToAnotherProvider.setAddress(contractAddress);
+        transferToAnotherProvider.setTopics(List.of(
+            transferTopic,
+            "0x" + "0".repeat(64),
+            "0x" + "0".repeat(24) + "22".repeat(20),
+            "0x2a"
+        ));
+        TransactionReceipt receipt = new TransactionReceipt();
+        receipt.setLogs(List.of(unrelatedContract, incomplete, nonMintTransfer, transferToAnotherProvider));
+
+        assertThatThrownBy(() -> service.extractCreatedLabId(receipt, providerWallet))
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessageContaining("mint Transfer event");
+    }
+
+    @Test
     void metadataPreflightReadsGeneratedGatewayDocumentBeforeListing() throws Exception {
         Path metadataFile = tempDir.resolve("lab-content/content/lab-demo/metadata.json");
         Files.createDirectories(metadataFile.getParent());
@@ -658,6 +898,269 @@ class LabAdminServiceTest {
     }
 
     @Test
+    void publishRejectsInsecureGeneratedMetadataLinksBeforeLookingUpExistingLabs() {
+        String wallet = "0x1111111111111111111111111111111111111111";
+        String creatorHash = "0x" + "45".repeat(32);
+        when(institutionalWalletService.isConfigured()).thenReturn(true);
+        when(institutionalWalletService.getInstitutionalWalletAddress()).thenReturn(wallet);
+        when(walletService.isLabProvider(wallet)).thenReturn(true);
+        ReflectionTestUtils.setField(service, "configuredCreatorPucHash", creatorHash);
+
+        List<Map<String, Object>> unsafeLinks = List.of(
+            Map.of("image", "http://assets.example/cover.png"),
+            Map.of("images", List.of("http://assets.example/cover.png")),
+            Map.of("docs", List.of("http://assets.example/manual.pdf"))
+        );
+        for (Map<String, Object> links : unsafeLinks) {
+            Map<String, Object> metadata = new java.util.LinkedHashMap<>();
+            metadata.put("contentId", "unsafe-links");
+            metadata.put("name", "Unsafe links");
+            metadata.put("description", "Generated metadata must use HTTPS links");
+            metadata.put("maxConcurrentUsers", 4);
+            metadata.putAll(links);
+            var request = new LabAdminPublishRequest(
+                "full", false, null, metadata, BigInteger.ZERO,
+                "https://lab.example.edu/fmu", "BouncingBall.fmu", 1, false, creatorHash
+            );
+
+            assertThatThrownBy(() -> service.publish(request, "unsafe-metadata-command"))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("HTTPS URL");
+        }
+
+        verify(walletService, never()).getLabsOwnedByProvider(wallet);
+    }
+
+    @Test
+    void publishReturnsTheExistingOwnedLabForDuplicateGeneratedMetadata() throws Exception {
+        String wallet = "0x1111111111111111111111111111111111111111";
+        String creatorHash = "0x" + "45".repeat(32);
+        BigInteger existingLabId = BigInteger.valueOf(42);
+        String metadataUri = "https://lab.example.edu/lab-content/content/reused-lab/metadata.json";
+        when(institutionalWalletService.isConfigured()).thenReturn(true);
+        when(institutionalWalletService.getInstitutionalWalletAddress()).thenReturn(wallet);
+        when(walletService.isLabProvider(wallet)).thenReturn(true);
+        when(walletService.getLabsOwnedByProvider(wallet)).thenReturn(List.of(existingLabId));
+        when(walletService.getLabTokenUri(existingLabId)).thenReturn(Optional.of(metadataUri));
+        ReflectionTestUtils.setField(service, "configuredCreatorPucHash", creatorHash);
+
+        var request = new LabAdminPublishRequest(
+            "full", false, null,
+            Map.of(
+                "contentId", "reused-lab",
+                "name", "Existing lab",
+                "description", "Same generated document",
+                "maxConcurrentUsers", 4
+            ),
+            BigInteger.valueOf(5), "https://lab.example.edu/fmu", "BouncingBall.fmu", 1, false, creatorHash
+        );
+
+        var response = service.publish(request, "duplicate-publish-command");
+
+        assertThat(response.success()).isTrue();
+        assertThat(response.action()).isEqualTo("existingLab");
+        assertThat(response.transactionHash()).isNull();
+        assertThat(response.status()).isEqualTo("already_exists");
+        assertThat(response.labId()).isEqualTo(existingLabId);
+        assertThat(response.metadataUrl()).isEqualTo(metadataUri);
+        verify(service, never()).loadWritableDiamond(any(String.class));
+    }
+
+    @Test
+    void institutionNamesAreTrimmedDeduplicatedAndUnavailableLookupsFailClosed() throws Exception {
+        String institution = "0x2222222222222222222222222222222222222222";
+        Diamond diamond = mock(Diamond.class);
+        RemoteFunctionCall<String[]> organizationsCall = mockRemoteFunctionCall();
+        when(diamond.getRegisteredSchacHomeOrganizations(institution)).thenReturn(organizationsCall);
+        when(organizationsCall.send()).thenReturn(new String[] {"  example.edu ", "", null, "example.edu", "pucv.cl"});
+
+        assertThat((String) ReflectionTestUtils.invokeMethod(service, "resolveInstitutionName", diamond, institution))
+            .isEqualTo("example.edu, pucv.cl");
+        assertThat((String) ReflectionTestUtils.invokeMethod(service, "resolveInstitutionName", diamond, null)).isNull();
+        assertThat((String) ReflectionTestUtils.invokeMethod(
+            service, "resolveInstitutionName", diamond, "0x0000000000000000000000000000000000000000"
+        )).isNull();
+
+        when(organizationsCall.send()).thenThrow(new IllegalStateException("RPC unavailable"));
+        assertThat((String) ReflectionTestUtils.invokeMethod(service, "resolveInstitutionName", diamond, institution))
+            .isNull();
+    }
+
+    @Test
+    void gatewayScopeEnforcesAuthenticatedAndInstitutionWideBoundaries() {
+        MockHttpServletRequest request = new MockHttpServletRequest();
+        request.setAttribute(
+            LabAdminGatewayScope.REQUEST_ATTRIBUTE,
+            LabAdminGatewayScope.forGateway("gateway-a.example.edu")
+        );
+        RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(request));
+        try {
+            assertThat((String) ReflectionTestUtils.invokeMethod(service, "resolveGatewayScope", (Object) null))
+                .isEqualTo("gateway-a.example.edu");
+            assertThatThrownBy(() -> ReflectionTestUtils.invokeMethod(
+                service, "resolveGatewayScope", "gateway-b.example.edu"
+            )).isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("does not match");
+
+            request.setAttribute(
+                LabAdminGatewayScope.REQUEST_ATTRIBUTE,
+                LabAdminGatewayScope.forGateway("")
+            );
+            assertThatThrownBy(() -> ReflectionTestUtils.invokeMethod(service, "resolveGatewayScope", (Object) null))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Invalid gateway scope");
+
+            request.setAttribute(
+                LabAdminGatewayScope.REQUEST_ATTRIBUTE,
+                LabAdminGatewayScope.forInstitution()
+            );
+            assertThat((String) ReflectionTestUtils.invokeMethod(service, "resolveGatewayScope", (Object) null)).isNull();
+            assertThat((String) ReflectionTestUtils.invokeMethod(
+                service, "resolveGatewayScope", "gateway-b.example.edu"
+            )).isEqualTo("gateway-b.example.edu");
+        } finally {
+            RequestContextHolder.resetRequestAttributes();
+        }
+    }
+
+    @Test
+    void actionableReservationListingReturnsAnEmptyPageWithoutChainCallsWhenProviderOwnsNoLabs() throws Exception {
+        String wallet = "0x1111111111111111111111111111111111111111";
+        when(institutionalWalletService.isConfigured()).thenReturn(true);
+        when(institutionalWalletService.getInstitutionalWalletAddress()).thenReturn(wallet);
+        when(walletService.isLabProvider(wallet)).thenReturn(true);
+        when(walletService.getLabsOwnedByProvider(wallet)).thenReturn(List.of());
+        Diamond readonly = mock(Diamond.class);
+        doReturn(readonly).when(service).loadReadonlyDiamond();
+
+        Map<String, Object> response = service.listActionableReservations();
+
+        assertThat(response.get("success")).isEqualTo(true);
+        assertThat(response.get("view")).isEqualTo("actionable");
+        assertThat(response.get("reservations")).isEqualTo(List.of());
+        assertThat(response.get("hasMore")).isEqualTo(false);
+        assertThat(response.get("rpcBudgetExhausted")).isEqualTo(false);
+        Map<?, ?> pagination = (Map<?, ?>) response.get("pagination");
+        assertThat(pagination.get("offset")).isEqualTo(0);
+        assertThat(pagination.get("limit")).isEqualTo(100);
+        assertThat(pagination.get("returned")).isEqualTo(0);
+        assertThat(pagination.get("nextOffset")).isEqualTo(0);
+        assertThat(pagination.get("hasMore")).isEqualTo(false);
+        assertThat(pagination.get("rpcCalls")).isEqualTo(0);
+        verifyNoInteractions(readonly);
+    }
+
+    @Test
+    void gatewayUploadsUseSeparateStorageNamespaces() throws Exception {
+        MockMultipartFile file = new MockMultipartFile(
+            "file", "manual.pdf", "application/pdf", "%PDF-1.7".getBytes(StandardCharsets.UTF_8)
+        );
+        MockHttpServletRequest request = new MockHttpServletRequest();
+        RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(request));
+        try {
+            request.setAttribute(
+                LabAdminGatewayScope.REQUEST_ATTRIBUTE,
+                LabAdminGatewayScope.forGateway("gateway-a.example.edu")
+            );
+            var gatewayA = service.saveAsset("shared-lab", "docs", file);
+            request.setAttribute(
+                LabAdminGatewayScope.REQUEST_ATTRIBUTE,
+                LabAdminGatewayScope.forGateway("gateway-b.example.edu")
+            );
+            var gatewayB = service.saveAsset("shared-lab", "docs", file);
+
+            assertThat(gatewayA.path()).isNotEqualTo(gatewayB.path());
+            assertThat(gatewayA.path()).contains("/content/gw-").contains("-shared-lab/docs/");
+            assertThat(gatewayB.path()).contains("/content/gw-").contains("-shared-lab/docs/");
+            assertThat(Files.exists(tempDir.resolve("lab-content").resolve(gatewayA.path().substring(1)))).isTrue();
+            assertThat(Files.exists(tempDir.resolve("lab-content").resolve(gatewayB.path().substring(1)))).isTrue();
+        } finally {
+            RequestContextHolder.resetRequestAttributes();
+        }
+    }
+
+    @Test
+    void reservationStatusDescriptionsCoverKnownAndFutureContractValues() {
+        assertThat((String) ReflectionTestUtils.invokeMethod(service, "describeReservationStatus", (Object) null))
+            .isEqualTo("UNKNOWN");
+        assertThat((String) ReflectionTestUtils.invokeMethod(service, "describeReservationStatus", BigInteger.ZERO))
+            .isEqualTo("PENDING");
+        assertThat((String) ReflectionTestUtils.invokeMethod(service, "describeReservationStatus", BigInteger.ONE))
+            .isEqualTo("CONFIRMED");
+        assertThat((String) ReflectionTestUtils.invokeMethod(service, "describeReservationStatus", BigInteger.TWO))
+            .isEqualTo("ACCESS_AUTHORIZED");
+        assertThat((String) ReflectionTestUtils.invokeMethod(
+            service, "describeReservationStatus", BigInteger.valueOf(3)
+        )).isEqualTo("COLLECTED");
+        assertThat((String) ReflectionTestUtils.invokeMethod(
+            service, "describeReservationStatus", BigInteger.valueOf(4)
+        )).isEqualTo("CANCELLED");
+        assertThat((String) ReflectionTestUtils.invokeMethod(
+            service, "describeReservationStatus", BigInteger.valueOf(9)
+        )).isEqualTo("UNKNOWN(9)");
+    }
+
+    @Test
+    void existingLabPreflightUsesTheOnChainResourceTypeAndRejectsMissingValues() throws Exception {
+        BigInteger labId = BigInteger.valueOf(9);
+        Diamond readonly = mock(Diamond.class);
+        RemoteFunctionCall<Diamond.Lab> labCall = mockRemoteFunctionCall();
+        doReturn(readonly).when(service).loadReadonlyDiamond();
+        when(readonly.getLab(labId)).thenReturn(labCall);
+        when(labCall.send()).thenReturn(new Diamond.Lab(
+            labId,
+            new Diamond.LabBase(
+                "https://lab.example.edu/metadata.json",
+                BigInteger.ONE,
+                "https://lab.example.edu/fmu",
+                "BouncingBall.fmu",
+                BigInteger.ZERO,
+                BigInteger.ONE
+            )
+        ));
+
+        assertThat((BigInteger) ReflectionTestUtils.invokeMethod(service, "resolveOnChainResourceType", labId))
+            .isEqualTo(BigInteger.ONE);
+
+        when(labCall.send()).thenReturn(null);
+        assertThatThrownBy(() -> ReflectionTestUtils.invokeMethod(service, "resolveOnChainResourceType", labId))
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessageContaining("resource type is unavailable");
+        when(labCall.send()).thenReturn(new Diamond.Lab(labId, null));
+        assertThatThrownBy(() -> ReflectionTestUtils.invokeMethod(service, "resolveOnChainResourceType", labId))
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessageContaining("resource type is unavailable");
+        when(labCall.send()).thenReturn(new Diamond.Lab(
+            labId,
+            new Diamond.LabBase(
+                "https://lab.example.edu/metadata.json",
+                BigInteger.ONE,
+                "https://lab.example.edu/fmu",
+                "BouncingBall.fmu",
+                BigInteger.ZERO,
+                null
+            )
+        ));
+        assertThatThrownBy(() -> ReflectionTestUtils.invokeMethod(service, "resolveOnChainResourceType", labId))
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessageContaining("resource type is unavailable");
+    }
+
+    @Test
+    void quickMetadataRequiresHttpsOrTheConfiguredGatewayUrl() {
+        assertThat((String) ReflectionTestUtils.invokeMethod(
+            service, "requireHttpsUrl", "https://metadata.example/lab.json", "metadataUrl"
+        )).isEqualTo("https://metadata.example/lab.json");
+        assertThat((String) ReflectionTestUtils.invokeMethod(
+            service, "requireHttpsUrl", "https://lab.example.edu/lab-content/metadata.json", "metadataUrl"
+        )).isEqualTo("https://lab.example.edu/lab-content/metadata.json");
+        assertThatThrownBy(() -> ReflectionTestUtils.invokeMethod(
+            service, "requireHttpsUrl", "http://metadata.example/lab.json", "metadataUrl"
+        )).isInstanceOf(IllegalArgumentException.class)
+            .hasMessageContaining("must be an HTTPS URL");
+    }
+
+    @Test
     void generatedFmuMetadataRequiresDeclaredCapacity() {
         Map<String, Object> metadata = Map.of(
             "name", "Incomplete FMU",
@@ -678,6 +1181,71 @@ class LabAdminServiceTest {
         assertThatThrownBy(() -> service.publish(null))
             .isInstanceOf(IllegalArgumentException.class)
             .hasMessageContaining("Idempotency-Key is required");
+    }
+
+    @Test
+    void publishWritesGeneratedMetadataAndReturnsTheMintedLabFromItsOwnReceipt() throws Exception {
+        String wallet = "0x1111111111111111111111111111111111111111";
+        String contractAddress = "0x00000000000000000000000000000000000000aa";
+        String creatorHash = "0x" + "45".repeat(32);
+        BigInteger price = BigInteger.valueOf(12);
+        BigInteger resourceType = BigInteger.ONE;
+        Diamond writable = mock(Diamond.class);
+        RemoteFunctionCall<TransactionReceipt> addCall = mockRemoteFunctionCall();
+        TransactionReceipt receipt = new TransactionReceipt();
+        receipt.setStatus("0x1");
+        receipt.setTransactionHash("0xpublished");
+        Log transfer = new Log();
+        transfer.setAddress(contractAddress);
+        transfer.setTopics(Arrays.asList(
+            "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+            "0x" + "0".repeat(64),
+            "0x" + "0".repeat(24) + wallet.substring(2),
+            "0x" + "0".repeat(62) + "2a"
+        ));
+        receipt.setLogs(List.of(transfer));
+
+        when(institutionalWalletService.isConfigured()).thenReturn(true);
+        when(institutionalWalletService.getInstitutionalWalletAddress()).thenReturn(wallet);
+        when(walletService.isLabProvider(wallet)).thenReturn(true);
+        when(walletService.getLabsOwnedByProvider(wallet)).thenReturn(List.of());
+        when(writable.addLabWithPucHash(
+            any(String.class), eq(price), eq("https://lab.example.edu/fmu"), eq("BouncingBall.fmu"),
+            eq(resourceType), eq(creatorHash)
+        )).thenReturn(addCall);
+        when(addCall.send()).thenReturn(receipt);
+        doReturn(writable).when(service).loadWritableDiamond(any(String.class));
+        ReflectionTestUtils.setField(service, "contractAddress", contractAddress);
+
+        LabAdminPublishRequest request = new LabAdminPublishRequest(
+            "full",
+            false,
+            null,
+            Map.of(
+                "contentId", "published-fmu",
+                "name", "Published FMU",
+                "description", "A generated metadata publication",
+                "maxConcurrentUsers", 4
+            ),
+            price,
+            "https://lab.example.edu/fmu",
+            "BouncingBall.fmu",
+            1,
+            false,
+            creatorHash
+        );
+
+        var response = service.publish(request, "publish-fmu-command");
+
+        assertThat(response.success()).isTrue();
+        assertThat(response.action()).isEqualTo("addLabWithPucHash");
+        assertThat(response.labId()).isEqualTo(BigInteger.valueOf(42));
+        assertThat(response.metadataUrl()).isEqualTo(
+            "https://lab.example.edu/lab-content/content/published-fmu/metadata.json"
+        );
+        assertThat(Files.readString(tempDir.resolve("lab-content/content/published-fmu/metadata.json")))
+            .contains("Published FMU", "maxConcurrentUsers", "4");
+        verify(service).loadWritableDiamond("lab-admin:publish:request:publish-fmu-command");
     }
 
     @Test

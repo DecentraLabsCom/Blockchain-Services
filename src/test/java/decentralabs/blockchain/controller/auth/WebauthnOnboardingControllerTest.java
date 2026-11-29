@@ -334,4 +334,25 @@ class WebauthnOnboardingControllerTest {
                 .with(SecurityMockMvcRequestPostProcessors.csrf()))
             .andExpect(status().isUnauthorized());
     }
+
+    @Test
+    void getKeyStatusRejectsAUserOutsideTheAuthenticatedMarketplaceScope() throws Exception {
+        when(marketplaceEndpointAuthService.enforceServiceAuthorization(any(), any()))
+            .thenReturn(java.util.Map.of("puc", "another-user@institution.edu"));
+
+        mockMvc.perform(get("/onboarding/webauthn/key-status/user@institution.edu")
+                .with(SecurityMockMvcRequestPostProcessors.csrf()))
+            .andExpect(status().isForbidden());
+    }
+
+    @Test
+    void getKeyStatusRejectsAnInstitutionOutsideTheAuthenticatedMarketplaceScope() throws Exception {
+        when(marketplaceEndpointAuthService.enforceServiceAuthorization(any(), any()))
+            .thenReturn(java.util.Map.of("institutionId", "another-institution.edu"));
+
+        mockMvc.perform(get("/onboarding/webauthn/key-status/user@institution.edu")
+                .param("institutionId", "institution.edu")
+                .with(SecurityMockMvcRequestPostProcessors.csrf()))
+            .andExpect(status().isForbidden());
+    }
 }

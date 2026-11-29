@@ -118,7 +118,7 @@ public class InstitutionalCheckInService {
         if ("MINED_FAILED".equals(record.status())) {
             // The failed receipt already consumed the old nonce. Restarting a
             // new generation is safe even if the active chain or signer rotated.
-            record = outboxService.restartTerminalFailure(record.id());
+            record = outboxService.restartTerminalFailure(record.id(), configuredSigner);
         }
         if (outboxService.hasPersistedOnchainContext(record)) {
             BigInteger activeChainId;
@@ -156,7 +156,7 @@ public class InstitutionalCheckInService {
         }
         if ("MINED_FAILED".equals(record.status()) || "FAILED".equals(record.status())) {
             // The booking, payer and institutional identity were fully revalidated above.
-            record = outboxService.restartTerminalFailure(record.id());
+            record = outboxService.restartTerminalFailure(record.id(), configuredSigner);
         }
         boolean replacementRequested = replacementRequested(record);
         InstitutionalCheckInOutboxClaim claim = outboxService.claim(record.id());

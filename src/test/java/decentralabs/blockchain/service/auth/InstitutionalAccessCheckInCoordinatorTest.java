@@ -112,7 +112,8 @@ class InstitutionalAccessCheckInCoordinatorTest {
         InstitutionalCheckInOutboxRecord failed = record("MINED_FAILED");
         InstitutionalCheckInOutboxRecord restarted = record("PENDING");
         when(outboxService.enqueueAccessGranted(any(), any(), any(), any(), any(), any())).thenReturn(failed);
-        when(outboxService.restartTerminalFailure(failed.id())).thenReturn(restarted);
+        when(outboxService.restartTerminalFailure(failed.id(), "0x9999999999999999999999999999999999999999"))
+            .thenReturn(restarted);
         InstitutionalCheckInOutboxClaim claim = claim(restarted);
         when(outboxService.claim(restarted.id())).thenReturn(claim);
 
@@ -121,7 +122,7 @@ class InstitutionalAccessCheckInCoordinatorTest {
             Map.of("reservationKey", "0xabc", "lab", BigInteger.valueOf(42), "reservationStatus", BigInteger.ONE)
         );
 
-        verify(outboxService).restartTerminalFailure(7L);
+        verify(outboxService).restartTerminalFailure(7L, "0x9999999999999999999999999999999999999999");
         verify(nonceDispatcher).dispatch(claim, false);
     }
 
@@ -233,7 +234,8 @@ class InstitutionalAccessCheckInCoordinatorTest {
         InstitutionalCheckInOutboxRecord restarted = record("PENDING");
         InstitutionalCheckInOutboxClaim claim = claim(restarted);
         when(outboxService.enqueueAccessGranted(any(), any(), any(), any(), any(), any())).thenReturn(failed);
-        when(outboxService.restartTerminalFailure(failed.id())).thenReturn(restarted);
+        when(outboxService.restartTerminalFailure(failed.id(), "0x9999999999999999999999999999999999999999"))
+            .thenReturn(restarted);
         when(outboxService.claim(restarted.id())).thenReturn(claim);
 
         InstitutionalAccessCheckInCoordinator.AccessGrantedResult result = coordinator.recordAccessGranted(
@@ -242,7 +244,7 @@ class InstitutionalAccessCheckInCoordinatorTest {
         );
 
         assertThat(result).isEqualTo(InstitutionalAccessCheckInCoordinator.AccessGrantedResult.DISPATCHED);
-        verify(outboxService).restartTerminalFailure(failed.id());
+        verify(outboxService).restartTerminalFailure(failed.id(), "0x9999999999999999999999999999999999999999");
         verify(checkInOnChainService, never()).connectedChainId();
         verify(nonceDispatcher).dispatch(claim, false);
     }

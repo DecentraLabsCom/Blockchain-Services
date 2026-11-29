@@ -669,5 +669,56 @@ class WebauthnCredentialServiceTest {
             // The fact that we got here without exceptions proves it works
             assertThat(inMemoryOnlyService.isDatabaseAvailable()).isFalse();
         }
+
+        @Test
+        @DisplayName("Should summarize active platform, roaming, resident, and revoked credentials")
+        void shouldSummarizeCredentialCapabilitiesForOnboarding() {
+            inMemoryOnlyService.register(TEST_PUC, "platform", TEST_PUBLIC_KEY, TEST_AAGUID,
+                0L, "platform", true, null);
+            inMemoryOnlyService.register(TEST_PUC, "roaming", TEST_PUBLIC_KEY, TEST_AAGUID,
+                0L, "cross-platform", false, null);
+            inMemoryOnlyService.register(TEST_PUC, "mixed", TEST_PUBLIC_KEY, TEST_AAGUID,
+                0L, null, false, "internal, usb");
+            inMemoryOnlyService.register(TEST_PUC, "revoked", TEST_PUBLIC_KEY, TEST_AAGUID,
+                0L, null, false, "internal");
+            inMemoryOnlyService.revoke(TEST_PUC, "revoked");
+
+            var status = inMemoryOnlyService.getKeyStatus(TEST_PUC);
+
+            assertThat(status.isHasCredential()).isTrue();
+            assertThat(status.getCredentialCount()).isEqualTo(3);
+            assertThat(status.isHasRevokedCredentials()).isTrue();
+            assertThat(status.getLastRegisteredEpoch()).isNotNull();
+            assertThat(status.isHasPlatformCredential()).isTrue();
+            assertThat(status.isHasCrossPlatformCredential()).isTrue();
+            assertThat(status.isHasResidentCredential()).isTrue();
+        }
+
+        @Test
+        @DisplayName("Should revoke only active in-memory credentials older than the configured age")
+        void shouldRevokeExpiredInMemoryCredentialsAndRetainRecentOrAlreadyRevokedKeys() {
+            ReflectionTestUtils.setField(inMemoryOnlyService, "credentialsMaxAgeDays", 1);
+            inMemoryOnlyService.register(TEST_PUC, "old", TEST_PUBLIC_KEY, TEST_AAGUID,
+                0L, null, null, null);
+            inMemoryOnlyService.register(TEST_PUC, "recent", TEST_PUBLIC_KEY, TEST_AAGUID,
+                0L, null, null, null);
+            inMemoryOnlyService.register(TEST_PUC, "already-revoked", TEST_PUBLIC_KEY, TEST_AAGUID,
+                0L, null, null, null);
+
+            var old = inMemoryOnlyService.findCredential(TEST_PUC, "old").orElseThrow();
+            old.setCreatedAt(1L);
+            var recent = inMemoryOnlyService.findCredential(TEST_PUC, "recent").orElseThrow();
+            recent.setCreatedAt(Instant.now().getEpochSecond());
+            inMemoryOnlyService.revoke(TEST_PUC, "already-revoked");
+
+            inMemoryOnlyService.revokeExpiredCredentials();
+
+            assertThat(inMemoryOnlyService.findCredential(TEST_PUC, "old").orElseThrow().isActive()).isFalse();
+            assertThat(inMemoryOnlyService.findCredential(TEST_PUC, "old").orElseThrow().getRevokedAt())
+                .isNotNull();
+            assertThat(inMemoryOnlyService.findCredential(TEST_PUC, "recent").orElseThrow().isActive()).isTrue();
+            assertThat(inMemoryOnlyService.findCredential(TEST_PUC, "already-revoked").orElseThrow().isActive())
+                .isFalse();
+        }
     }
 }

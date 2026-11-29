@@ -1299,6 +1299,13 @@ public class LabAdminService {
         for (String url : stringList(metadata.get("docs"))) {
             requireHttpsOrGatewayUrl(url, "docs");
         }
+        List<Map<String, Object>> attributes = metadataAttributes(metadata.get("attributes"));
+        for (String url : Optional.ofNullable(findAttributeList(attributes, "additionalImages")).orElse(List.of())) {
+            requireHttpsOrGatewayUrl(url, "images");
+        }
+        for (String url : Optional.ofNullable(findAttributeList(attributes, "docs")).orElse(List.of())) {
+            requireHttpsOrGatewayUrl(url, "docs");
+        }
     }
 
     private void validateGeneratedMetadataCapacity(Map<String, Object> metadata, BigInteger resourceType) {

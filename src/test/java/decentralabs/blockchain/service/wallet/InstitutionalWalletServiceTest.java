@@ -1,9 +1,15 @@
 package decentralabs.blockchain.service.wallet;
 
 import decentralabs.blockchain.service.persistence.WalletPersistenceService;
+import java.io.FileInputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Properties;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.api.io.TempDir;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.test.util.ReflectionTestUtils;
@@ -18,6 +24,9 @@ import static org.mockito.Mockito.when;
 
 @ExtendWith(MockitoExtension.class)
 class InstitutionalWalletServiceTest {
+
+    @TempDir
+    Path tempDir;
 
     private static final String PRIVATE_KEY =
         "0x59c6995e998f97a5a0044966f0945389d2f5dc5b28d07f0bcdce5dab66f5d7bf";
@@ -123,5 +132,64 @@ class InstitutionalWalletServiceTest {
 
         when(persistenceService.getWallet(CREDENTIALS.getAddress())).thenReturn(null);
         assertThat(institutionalWalletService.isConfigured()).isFalse();
+    }
+
+    @Test
+    void savedWalletConfigurationGeneratesAnEncryptionKeyAndReloadsWithoutPlaintextSecrets() throws Exception {
+        Path configFile = tempDir.resolve("nested/wallet-config.properties");
+        Path keyFile = tempDir.resolve("nested/.wallet-encryption-key");
+        ReflectionTestUtils.setField(institutionalWalletService, "walletConfigFile", configFile.toString());
+        ReflectionTestUtils.setField(institutionalWalletService, "walletEncryptionKeyFile", keyFile.toString());
+        ReflectionTestUtils.setField(institutionalWalletService, "walletConfigEncryptionKey", "");
+
+        institutionalWalletService.saveConfigToFile(CREDENTIALS.getAddress(), "config-password");
+
+        assertThat(Files.exists(configFile)).isTrue();
+        assertThat(Files.exists(keyFile)).isTrue();
+        assertThat(Files.readString(keyFile, StandardCharsets.UTF_8)).hasSize(44);
+        Properties saved = new Properties();
+        try (FileInputStream input = new FileInputStream(configFile.toFile())) {
+            saved.load(input);
+        }
+        String encryptedPassword = saved.getProperty("institutional.wallet.password.encrypted");
+        assertThat(encryptedPassword).isNotBlank().isNotEqualTo("config-password");
+
+        when(persistenceService.getWallet(CREDENTIALS.getAddress())).thenReturn("encrypted-private-key");
+        when(walletService.decryptPrivateKey("encrypted-private-key", "config-password"))
+            .thenReturn(PRIVATE_KEY);
+        InstitutionalWalletService restarted = new InstitutionalWalletService(walletService, persistenceService);
+        ReflectionTestUtils.setField(restarted, "walletConfigFile", configFile.toString());
+        ReflectionTestUtils.setField(restarted, "walletEncryptionKeyFile", keyFile.toString());
+        ReflectionTestUtils.setField(restarted, "institutionalWalletAddress", "");
+        ReflectionTestUtils.setField(restarted, "institutionalWalletPassword", "");
+        ReflectionTestUtils.setField(restarted, "walletConfigEncryptionKey", "");
+
+        restarted.initializeInstitutionalWallet();
+
+        assertThat(restarted.getInstitutionalWalletAddress()).isEqualTo(CREDENTIALS.getAddress());
+        assertThat(restarted.getInstitutionalCredentials().getAddress()).isEqualTo(CREDENTIALS.getAddress());
+        verify(walletService).decryptPrivateKey("encrypted-private-key", "config-password");
+    }
+
+    @Test
+    void malformedEncryptedConfigPasswordDoesNotReachWalletPersistence() throws Exception {
+        Path configFile = tempDir.resolve("wallet-config.properties");
+        Properties properties = new Properties();
+        properties.setProperty("institutional.wallet.address", CREDENTIALS.getAddress());
+        properties.setProperty("institutional.wallet.password.encrypted", "not-valid-base64!");
+        try (var output = Files.newOutputStream(configFile)) {
+            properties.store(output, "fixture");
+        }
+
+        InstitutionalWalletService restarted = new InstitutionalWalletService(walletService, persistenceService);
+        ReflectionTestUtils.setField(restarted, "walletConfigFile", configFile.toString());
+        ReflectionTestUtils.setField(restarted, "walletConfigEncryptionKey", "test-encryption-key");
+        ReflectionTestUtils.setField(restarted, "institutionalWalletAddress", "");
+        ReflectionTestUtils.setField(restarted, "institutionalWalletPassword", "");
+
+        restarted.initializeInstitutionalWallet();
+
+        assertThat(ReflectionTestUtils.getField(restarted, "institutionalWalletPassword")).isEqualTo("");
+        verifyNoInteractions(persistenceService, walletService);
     }
 }

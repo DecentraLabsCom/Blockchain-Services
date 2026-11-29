@@ -24,8 +24,10 @@ import org.web3j.protocol.Web3j;
 import org.web3j.protocol.core.DefaultBlockParameterName;
 import org.web3j.protocol.core.Request;
 import org.web3j.protocol.core.methods.response.EthEstimateGas;
+import org.web3j.protocol.core.methods.response.EthGetTransactionReceipt;
 import org.web3j.protocol.core.methods.response.EthGetTransactionCount;
 import org.web3j.protocol.core.methods.response.EthSendTransaction;
+import org.web3j.protocol.core.methods.response.TransactionReceipt;
 import org.web3j.tx.TransactionManager;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -221,6 +223,79 @@ class InstitutionalAdminServiceTest {
 
             assertThat(response.getMessage()).doesNotContain("only allowed from localhost");
         }
+    }
+
+    @Test
+    void transactionStatusReportsPendingSuccessAndRevertedReceipts() throws Exception {
+        String hash = "0x" + "a1".repeat(32);
+        @SuppressWarnings("unchecked")
+        Request<?, EthGetTransactionReceipt> receiptRequest = mock(Request.class);
+        org.mockito.Mockito.doReturn(receiptRequest).when(web3j).ethGetTransactionReceipt(hash);
+
+        EthGetTransactionReceipt pending = new EthGetTransactionReceipt();
+        EthGetTransactionReceipt succeeded = new EthGetTransactionReceipt();
+        TransactionReceipt successReceipt = new TransactionReceipt();
+        successReceipt.setStatus("0x1");
+        successReceipt.setBlockNumber("0x2a");
+        successReceipt.setGasUsed("0x5208");
+        succeeded.setResult(successReceipt);
+        EthGetTransactionReceipt reverted = new EthGetTransactionReceipt();
+        TransactionReceipt revertedReceipt = new TransactionReceipt();
+        revertedReceipt.setStatus("0x0");
+        revertedReceipt.setBlockNumber("0x2b");
+        revertedReceipt.setGasUsed("0x1");
+        reverted.setResult(revertedReceipt);
+        when(receiptRequest.send()).thenReturn(pending, succeeded, reverted);
+
+        assertThat(adminService.getTransactionStatus(hash))
+            .containsEntry("success", true)
+            .containsEntry("confirmed", false)
+            .containsEntry("pending", true)
+            .containsEntry("status", "pending");
+        assertThat(adminService.getTransactionStatus(hash))
+            .containsEntry("confirmed", true)
+            .containsEntry("pending", false)
+            .containsEntry("status", "success")
+            .containsEntry("receiptStatus", "0x1")
+            .containsEntry("blockNumber", "42")
+            .containsEntry("gasUsed", "21000");
+        assertThat(adminService.getTransactionStatus(hash))
+            .containsEntry("confirmed", true)
+            .containsEntry("status", "failed")
+            .containsEntry("receiptStatus", "0x0");
+    }
+
+    @Test
+    void transactionStatusRejectsInvalidHashesAndReportsRpcFailures() throws Exception {
+        assertThat(adminService.getTransactionStatus("not-a-transaction-hash"))
+            .containsEntry("success", false)
+            .containsEntry("error", "Invalid transaction hash");
+
+        String hash = "0x" + "b2".repeat(32);
+        @SuppressWarnings("unchecked")
+        Request<?, EthGetTransactionReceipt> receiptRequest = mock(Request.class);
+        org.mockito.Mockito.doReturn(receiptRequest).when(web3j).ethGetTransactionReceipt(hash);
+        when(receiptRequest.send()).thenThrow(new java.io.IOException("receipt node offline"));
+
+        assertThat(adminService.getTransactionStatus(hash))
+            .containsEntry("success", false)
+            .containsEntry("error", "Failed to retrieve transaction status: receipt node offline");
+    }
+
+    @Test
+    void privateNetworkAccessTokenAcceptsTrimmedHeaderAndBearerButRejectsWrongTokens() {
+        ReflectionTestUtils.setField(adminService, "accessToken", "admin-secret");
+        String tokenHeader = (String) ReflectionTestUtils.getField(adminService, "accessTokenHeader");
+        when(httpServletRequest.getHeader(tokenHeader)).thenReturn(" admin-secret ");
+        assertThat((boolean) ReflectionTestUtils.invokeMethod(adminService, "hasValidAccessToken")).isTrue();
+
+        when(httpServletRequest.getHeader(tokenHeader)).thenReturn(" ");
+        when(httpServletRequest.getHeader("Authorization")).thenReturn("Bearer admin-secret");
+        assertThat((boolean) ReflectionTestUtils.invokeMethod(adminService, "hasValidAccessToken")).isTrue();
+
+        when(httpServletRequest.getHeader(tokenHeader)).thenReturn(null);
+        when(httpServletRequest.getHeader("Authorization")).thenReturn("Bearer wrong");
+        assertThat((boolean) ReflectionTestUtils.invokeMethod(adminService, "hasValidAccessToken")).isFalse();
     }
 
     @Nested

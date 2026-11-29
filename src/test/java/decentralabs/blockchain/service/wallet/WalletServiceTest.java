@@ -1,16 +1,19 @@
 package decentralabs.blockchain.service.wallet;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import decentralabs.blockchain.dto.wallet.BalanceResponse;
+import decentralabs.blockchain.dto.billing.CreditLedgerSnapshot;
 import decentralabs.blockchain.dto.wallet.EventListenerResponse;
 import decentralabs.blockchain.dto.wallet.NetworkResponse;
 import decentralabs.blockchain.dto.wallet.PayoutRequestSimulationResult;
@@ -24,10 +27,12 @@ import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.math.BigInteger;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.stream.IntStream;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import org.junit.jupiter.api.BeforeEach;
@@ -41,17 +46,23 @@ import org.slf4j.LoggerFactory;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.web3j.abi.FunctionReturnDecoder;
+import org.web3j.abi.FunctionEncoder;
 import org.web3j.abi.TypeEncoder;
 import org.web3j.abi.datatypes.DynamicArray;
 import org.web3j.abi.datatypes.Address;
 import org.web3j.abi.datatypes.Bool;
 import org.web3j.abi.datatypes.Type;
 import org.web3j.abi.datatypes.Utf8String;
+import org.web3j.abi.datatypes.generated.Bytes32;
+import org.web3j.abi.datatypes.generated.Uint8;
+import org.web3j.abi.datatypes.generated.Uint48;
+import org.web3j.abi.datatypes.generated.Uint256;
 import org.web3j.protocol.Web3j;
 import org.web3j.protocol.core.Response;
 import org.web3j.protocol.core.DefaultBlockParameterName;
 import org.web3j.protocol.core.RemoteFunctionCall;
 import org.web3j.protocol.core.Request;
+import org.web3j.protocol.core.methods.request.Transaction;
 import org.web3j.protocol.core.methods.response.EthCall;
 import org.web3j.protocol.core.methods.response.EthBlockNumber;
 import org.web3j.protocol.core.methods.response.EthGetBalance;
@@ -318,6 +329,209 @@ class WalletServiceTest {
     }
 
     @Test
+    void institutionalFinancialViewsExposePeriodStartAndExactOnChainTotals() throws Exception {
+        WalletService spyService = spy(service);
+        org.mockito.Mockito.doReturn(web3j).when(spyService).getWeb3jInstance();
+        stubEthCalls(
+            web3j,
+            ethCallResponse(encodeValues(
+                new Uint256(BigInteger.valueOf(125)),
+                new Uint256(BigInteger.valueOf(9_000)),
+                new Uint256(BigInteger.valueOf(10_000)),
+                new Uint256(BigInteger.valueOf(1_000)),
+                new Uint256(BigInteger.valueOf(1_700_000_000L)),
+                new Uint256(BigInteger.valueOf(1_700_086_400L)),
+                new Uint256(BigInteger.valueOf(86_400))
+            )),
+            ethCallResponse(encodeValues(new Uint256(BigInteger.ZERO), new Uint256(BigInteger.valueOf(1_700_000_000L))))
+        );
+
+        var stats = spyService.getInstitutionalUserFinancialStats(
+            "0x1111111111111111111111111111111111111111", "student@example.edu"
+        );
+        assertThat(stats).isPresent();
+        assertThat(stats.orElseThrow().getCurrentPeriodSpent()).isEqualTo(BigInteger.valueOf(125));
+        assertThat(stats.orElseThrow().getTotalHistoricalSpent()).isEqualTo(BigInteger.valueOf(9_000));
+        assertThat(stats.orElseThrow().getRemainingAllowance()).isEqualTo(BigInteger.valueOf(1_000));
+        assertThat(stats.orElseThrow().getPeriodDuration()).isEqualTo(BigInteger.valueOf(86_400));
+        assertThat(spyService.getInstitutionalCurrentPeriodStart(
+            "0x1111111111111111111111111111111111111111"
+        )).contains(BigInteger.valueOf(1_700_000_000L));
+        assertThat(spyService.getInstitutionalCurrentPeriodStart(" ")).isEmpty();
+    }
+
+    @Test
+    void defaultAdminAndInstitutionRoleChecksUseTheContractRoleAndRejectBlankAccounts() throws Exception {
+        WalletService spyService = spy(service);
+        org.mockito.Mockito.doReturn(web3j).when(spyService).getWeb3jInstance();
+        byte[] roleBytes = new byte[32];
+        Arrays.fill(roleBytes, (byte) 0x2a);
+        String roleHex = org.web3j.utils.Numeric.toHexString(roleBytes);
+        stubEthCalls(
+            web3j,
+            ethCallResponse(encodeValues(new Bytes32(roleBytes))),
+            ethCallResponse(encodeValues(new Bytes32(roleBytes))),
+            ethCallResponse(encodeValues(new Bool(true))),
+            ethCallResponse(encodeValues(new Bool(true))),
+            ethCallResponse(encodeValues(new Bool(false)))
+        );
+
+        assertThat(spyService.getDefaultAdminRole()).contains(roleHex);
+        assertThat(spyService.isDefaultAdmin("0x1111111111111111111111111111111111111111")).isTrue();
+        assertThat(spyService.isInstitution("0x2222222222222222222222222222222222222222")).isTrue();
+        assertThat(spyService.hasRole(" ", "0x3333333333333333333333333333333333333333")).isFalse();
+        assertThat(spyService.isDefaultAdmin(" ")).isFalse();
+        assertThat(spyService.isInstitution(null)).isFalse();
+    }
+
+    @Test
+    void creditLedgerSnapshotDecodesAbiPagesAndPreservesRawUnitsAndOrder() throws Exception {
+        String account = "0x" + "3".repeat(40);
+        var ledger = spy(service);
+        org.mockito.Mockito.doReturn(web3j).when(ledger).getWeb3jInstance();
+        BigInteger purchased = new BigInteger("188250001");
+        BigInteger available = new BigInteger("100000007");
+        BigInteger locked = new BigInteger("41000003");
+        byte[] orderReference = new byte[32];
+        Arrays.fill(orderReference, (byte) 0x53);
+
+        var purchase = new Diamond.CreditLotStruct(
+            new Uint256(842), new Bytes32(orderReference), new Uint256(purchased), new Uint256(available),
+            new Uint256(1882), new Uint48(1_710_000_000), new Uint48(1_740_000_000), new Bool(false)
+        );
+        var expired = new Diamond.CreditLotStruct(
+            new Uint256(791), new Bytes32(new byte[32]), new Uint256(250_000_000), Uint256.DEFAULT,
+            new Uint256(2500), new Uint48(1_701_000_000), new Uint48(1_709_000_000), new Bool(true)
+        );
+        List<Diamond.CreditMovementStruct> movements = IntStream.rangeClosed(0, 6)
+            .mapToObj(kind -> new Diamond.CreditMovementStruct(
+                new Uint8(kind), new Uint256(10_000_000 + kind), new Uint256(available), new Uint256(locked),
+                new Bytes32(orderReference), new Uint48(1_710_000_000 + kind)
+            )).toList();
+
+        stubEthCalls(web3j,
+            ethCallResponse(encodeValues(new Uint256(available))),
+            ethCallResponse(encodeValues(new Uint256(locked))),
+            abiPage(new DynamicArray<>(Diamond.CreditLotStruct.class, List.of(purchase)), 2),
+            abiPage(new DynamicArray<>(Diamond.CreditLotStruct.class, List.of(expired)), 2),
+            abiPage(new DynamicArray<>(Diamond.CreditMovementStruct.class, movements.subList(0, 4)), 7),
+            abiPage(new DynamicArray<>(Diamond.CreditMovementStruct.class, movements.subList(4, 7)), 7)
+        );
+
+        CreditLedgerSnapshot snapshot = ledger.getCreditLedgerSnapshot(account);
+
+        assertThat(snapshot.available()).isEqualTo(available);
+        assertThat(snapshot.locked()).isEqualTo(locked);
+        assertThat(snapshot.lots()).containsExactly(
+            new CreditLedgerSnapshot.Lot(0, BigInteger.valueOf(842), "0x" + "53".repeat(32), purchased,
+                available, BigInteger.valueOf(1882), BigInteger.valueOf(1_710_000_000), BigInteger.valueOf(1_740_000_000), false),
+            new CreditLedgerSnapshot.Lot(1, BigInteger.valueOf(791), "0x" + "00".repeat(32), BigInteger.valueOf(250_000_000),
+                BigInteger.ZERO, BigInteger.valueOf(2500), BigInteger.valueOf(1_701_000_000), BigInteger.valueOf(1_709_000_000), true)
+        );
+        List<String> movementTypes = new ArrayList<>(snapshot.movements().size());
+        for (var movement : snapshot.movements()) {
+            movementTypes.add(movement.type());
+        }
+        assertThat(movementTypes).containsExactly("MINT", "LOCK", "CAPTURE", "RELEASE", "CANCEL", "EXPIRE", "ADJUST");
+        assertThat(snapshot.movements().getLast()).isEqualTo(new CreditLedgerSnapshot.Movement(
+            "ADJUST", BigInteger.valueOf(10_000_006), "0x" + "53".repeat(32), BigInteger.valueOf(1_710_000_006), 6
+        ));
+
+        ArgumentCaptor<Transaction> requests = ArgumentCaptor.forClass(Transaction.class);
+        verify(web3j, times(6)).ethCall(requests.capture(), eq(DefaultBlockParameterName.LATEST));
+        BigInteger pageSize = BigInteger.valueOf(50);
+        List<String> requestData = new ArrayList<>(requests.getAllValues().size());
+        for (Transaction request : requests.getAllValues()) {
+            requestData.add(request.getData());
+        }
+        assertThat(requestData).containsExactly(
+            FunctionEncoder.encode(Diamond.availableBalanceOfFunction(account)),
+            FunctionEncoder.encode(Diamond.lockedBalanceOfFunction(account)),
+            FunctionEncoder.encode(Diamond.getCreditLotsFunction(account, BigInteger.ZERO, pageSize)),
+            FunctionEncoder.encode(Diamond.getCreditLotsFunction(account, BigInteger.ONE, pageSize)),
+            FunctionEncoder.encode(Diamond.getCreditMovementsFunction(account, BigInteger.ZERO, pageSize)),
+            FunctionEncoder.encode(Diamond.getCreditMovementsFunction(account, BigInteger.valueOf(4), pageSize))
+        );
+    }
+
+    @Test
+    void creditLedgerSnapshotRejectsAnUnknownMovementInsteadOfReturningAPartialLedger() throws Exception {
+        var ledger = spy(service);
+        org.mockito.Mockito.doReturn(web3j).when(ledger).getWeb3jInstance();
+        var unknownMovement = new Diamond.CreditMovementStruct(
+            new Uint8(7), new Uint256(123), Uint256.DEFAULT, Uint256.DEFAULT,
+            new Bytes32(new byte[32]), new Uint48(1_710_000_000)
+        );
+        stubEthCalls(web3j,
+            ethCallResponse(encodeValues(new Uint256(317))),
+            ethCallResponse(encodeValues(new Uint256(111))),
+            abiPage(new DynamicArray<>(Diamond.CreditLotStruct.class, List.of()), 0),
+            abiPage(new DynamicArray<>(Diamond.CreditMovementStruct.class, List.of(unknownMovement)), 1)
+        );
+
+        assertThatThrownBy(() -> ledger.getCreditLedgerSnapshot("0x" + "3".repeat(40)))
+            .isInstanceOf(IllegalStateException.class).hasMessage("Service-credit ledger could not be read")
+            .hasRootCauseMessage("Unknown on-chain credit movement kind: 7");
+    }
+
+    @Test
+    void labPresenceDistinguishesAnOwnerOfRevertFromAnRpcFailureOrEmptyResult() throws Exception {
+        var inventory = spy(service);
+        org.mockito.Mockito.doReturn(web3j).when(inventory).getWeb3jInstance();
+        stubEthCalls(web3j,
+            ethCallError("Upstream node unavailable"),
+            ethCallResponse("0x"),
+            ethCallError("execution reverted: ERC721 nonexistent token"),
+            ethCallResponse(encodeValues(new Address("0x" + "3".repeat(40))))
+        );
+
+        assertThat(inventory.resolveLabPresence(BigInteger.ZERO)).isEqualTo(WalletService.LabPresence.UNKNOWN);
+        BigInteger lab = BigInteger.valueOf(517);
+        assertThat(inventory.resolveLabPresence(lab)).isEqualTo(WalletService.LabPresence.UNKNOWN);
+        assertThat(inventory.resolveLabPresence(lab)).isEqualTo(WalletService.LabPresence.UNKNOWN);
+        assertThat(inventory.resolveLabPresence(lab)).isEqualTo(WalletService.LabPresence.ABSENT);
+        assertThat(inventory.resolveLabPresence(lab)).isEqualTo(WalletService.LabPresence.EXISTS);
+    }
+
+    @Test
+    void labMetadataOriginsUseTheCurrentOwnerAndDeduplicateRegisteredHttpsBackends() throws Exception {
+        String provider = "0x" + "5".repeat(40);
+        BigInteger lab = BigInteger.valueOf(517);
+        var inventory = spy(service);
+        org.mockito.Mockito.doReturn(web3j).when(inventory).getWeb3jInstance();
+        stubEthCalls(web3j,
+            ethCallResponse(encodeValues(new Address(provider))),
+            ethCallResponse(encodeValues(new Bool(true))),
+            ethCallError("ERC721 nonexistent token")
+        );
+
+        try (MockedStatic<Diamond> diamondStatic = org.mockito.Mockito.mockStatic(Diamond.class)) {
+            Diamond diamond = mock(Diamond.class);
+            diamondStatic.when(() -> Diamond.load(any(String.class), eq(web3j),
+                any(TransactionManager.class), any(ContractGasProvider.class))).thenReturn(diamond);
+            RemoteFunctionCall<String[]> organizations = mock(RemoteFunctionCall.class);
+            when(diamond.getRegisteredSchacHomeOrganizations(provider)).thenReturn(organizations);
+            when(organizations.send()).thenReturn(new String[]{
+                "  physics.example  ", "engineering.example", "robotics.example", null, " ",
+                "obsolete.example", "invalid.example", "offline.example"
+            });
+            stubMetadataBackend(diamond, "physics.example", " https://LABS.example:443/physics ");
+            stubMetadataBackend(diamond, "engineering.example", "https://labs.example/engineering");
+            stubMetadataBackend(diamond, "robotics.example", "https://robotics.example:8443/backend");
+            stubMetadataBackend(diamond, "obsolete.example", "http://obsolete.example/backend");
+            stubMetadataBackend(diamond, "invalid.example", "https://invalid.example/backend?mode=test");
+            RemoteFunctionCall<String> offline = mock(RemoteFunctionCall.class);
+            when(diamond.getSchacHomeOrganizationBackend("offline.example")).thenReturn(offline);
+            when(offline.send()).thenThrow(new IllegalStateException("backend lookup unavailable"));
+
+            assertThat(inventory.getLabMetadataOrigins(lab))
+                .containsExactly("https://labs.example", "https://robotics.example:8443");
+            assertThat(inventory.getLabMetadataOrigins(lab.add(BigInteger.ONE))).isEmpty();
+            verify(diamond, times(1)).getRegisteredSchacHomeOrganizations(provider);
+        }
+    }
+
+    @Test
     void providerAssociationAndTokenGuards_coverOwnershipAndValidation() throws Exception {
         WalletService spyService = spy(service);
         org.mockito.Mockito.doReturn(web3j).when(spyService).getWeb3jInstance();
@@ -327,6 +541,86 @@ class WalletServiceTest {
         assertThat(spyService.isLabOwnedByProvider(" ", BigInteger.ONE)).isFalse();
         assertThat(spyService.isLabOwnedByProvider("0x1111111111111111111111111111111111111111", BigInteger.ZERO)).isFalse();
         assertThat(spyService.getLabTokenUri(BigInteger.ZERO)).isEqualTo(Optional.empty());
+    }
+
+    @Test
+    void directBookingAuthorityAcceptsOwnerOrAuthorizedBackendOnly() throws Exception {
+        WalletService spyService = spy(service);
+        org.mockito.Mockito.doReturn(web3j).when(spyService).getWeb3jInstance();
+        String owner = "0x" + "5".repeat(40);
+        String authorizedBackend = "0x" + "6".repeat(40);
+        String unrelated = "0x" + "7".repeat(40);
+        stubEthCalls(web3j, ethCallResponse("0x1"), ethCallResponse("0x1"), ethCallResponse("0x1"));
+
+        try (
+            MockedStatic<FunctionReturnDecoder> decoder = org.mockito.Mockito.mockStatic(FunctionReturnDecoder.class);
+            MockedStatic<Diamond> diamondStatic = org.mockito.Mockito.mockStatic(Diamond.class)
+        ) {
+            decoder.when(() -> FunctionReturnDecoder.decode(any(String.class), any(List.class))).thenReturn(
+                List.of(new Address(owner)), List.of(new Address(owner)), List.of(new Address(owner))
+            );
+            Diamond diamond = mock(Diamond.class);
+            diamondStatic.when(() -> Diamond.load(any(String.class), eq(web3j),
+                any(TransactionManager.class), any(ContractGasProvider.class))).thenReturn(diamond);
+            RemoteFunctionCall<String> backendCall = mock(RemoteFunctionCall.class);
+            when(diamond.getAuthorizedBackend(owner)).thenReturn(backendCall);
+            when(backendCall.send()).thenReturn(authorizedBackend);
+
+            assertThat(spyService.isLabOwnedByProviderOrAuthorizedBackend(owner, BigInteger.valueOf(7))).isTrue();
+            assertThat(spyService.isLabOwnedByProviderOrAuthorizedBackend(authorizedBackend, BigInteger.valueOf(7))).isTrue();
+            assertThat(spyService.isLabOwnedByProviderOrAuthorizedBackend(unrelated, BigInteger.valueOf(7))).isFalse();
+            assertThat(spyService.isLabOwnedByProviderOrAuthorizedBackend(authorizedBackend, BigInteger.ZERO)).isFalse();
+        }
+    }
+
+    @Test
+    void onChainResourceTypeRequiresAValidLabAndAvailableStructField() throws Exception {
+        WalletService spyService = spy(service);
+        org.mockito.Mockito.doReturn(web3j).when(spyService).getWeb3jInstance();
+
+        try (MockedStatic<Diamond> diamondStatic = org.mockito.Mockito.mockStatic(Diamond.class)) {
+            Diamond diamond = mock(Diamond.class);
+            diamondStatic.when(() -> Diamond.load(any(String.class), eq(web3j),
+                any(TransactionManager.class), any(ContractGasProvider.class))).thenReturn(diamond);
+            RemoteFunctionCall<Diamond.Lab> labCall = mock(RemoteFunctionCall.class);
+            when(diamond.getLab(BigInteger.valueOf(7))).thenReturn(labCall);
+            when(labCall.send()).thenReturn(new Diamond.Lab(
+                BigInteger.valueOf(7), new Diamond.LabBase("uri", BigInteger.ONE, "", "", BigInteger.ONE, BigInteger.TWO)
+            ));
+
+            assertThat(spyService.getLabResourceType(BigInteger.valueOf(7))).isEqualTo(BigInteger.TWO);
+            assertThatThrownBy(() -> spyService.getLabResourceType(BigInteger.ZERO))
+                .isInstanceOf(IllegalArgumentException.class).hasMessage("labId is invalid");
+
+            when(labCall.send()).thenReturn(null);
+            assertThatThrownBy(() -> spyService.getLabResourceType(BigInteger.valueOf(7)))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("Unable to read on-chain resource type for lab 7")
+                .hasRootCauseMessage("On-chain resource type is unavailable");
+        }
+    }
+
+    @Test
+    void bytes32NormalizationPadsShortValuesAndKeepsTheRightmostBytes() {
+        byte[] empty = ReflectionTestUtils.invokeMethod(service, "toBytes32", (String) null);
+        byte[] shortValue = ReflectionTestUtils.invokeMethod(service, "toBytes32", "0x1234");
+        byte[] longValue = ReflectionTestUtils.invokeMethod(service, "toBytes32", "0x01" + "22".repeat(32));
+
+        assertThat(empty).hasSize(32).containsOnly((byte) 0);
+        assertThat(org.web3j.utils.Numeric.toHexString(shortValue)).isEqualTo("0x" + "00".repeat(30) + "1234");
+        assertThat(org.web3j.utils.Numeric.toHexString(longValue)).isEqualTo("0x" + "22".repeat(32));
+    }
+
+    @Test
+    void payoutRevertDecoderExtractsSolidityErrorString() {
+        String reason = "credit balance is locked";
+        String revertData = FunctionEncoder.encode(new org.web3j.abi.datatypes.Function(
+            "Error", List.of(new Utf8String(reason)), List.of()
+        ));
+
+        assertThat(revertData).startsWith("0x08c379a0");
+        assertThat((String) ReflectionTestUtils.invokeMethod(service, "decodeRevertReason", revertData))
+            .isEqualTo(reason);
     }
 
     @Test
@@ -765,6 +1059,16 @@ class WalletServiceTest {
         EthCall response = new EthCall();
         response.setError(new Response.Error(1, message));
         return response;
+    }
+
+    private EthCall abiPage(DynamicArray<?> page, long total) {
+        return ethCallResponse("0x" + FunctionEncoder.encodeConstructor(List.of(page, new Uint256(total))));
+    }
+
+    private void stubMetadataBackend(Diamond diamond, String organization, String url) throws Exception {
+        RemoteFunctionCall<String> request = mock(RemoteFunctionCall.class);
+        when(diamond.getSchacHomeOrganizationBackend(organization)).thenReturn(request);
+        when(request.send()).thenReturn(url);
     }
 
     private String encodeValues(Type<?>... types) {

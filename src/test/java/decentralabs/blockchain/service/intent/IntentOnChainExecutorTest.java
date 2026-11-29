@@ -19,6 +19,13 @@ import org.web3j.crypto.ECKeyPair;
 import org.web3j.protocol.Web3j;
 import org.web3j.protocol.core.Request;
 import org.web3j.protocol.core.methods.response.EthChainId;
+import org.web3j.protocol.core.methods.response.EthCall;
+import org.web3j.protocol.core.methods.response.EthGasPrice;
+import org.web3j.protocol.core.methods.response.EthSendTransaction;
+import org.web3j.protocol.core.methods.response.EthGetTransactionReceipt;
+import org.web3j.protocol.core.methods.response.TransactionReceipt;
+import org.web3j.protocol.core.methods.response.Log;
+import org.web3j.tx.TransactionManager;
 
 import decentralabs.blockchain.dto.intent.ActionIntentPayload;
 import decentralabs.blockchain.dto.intent.ReservationIntentPayload;
@@ -79,6 +86,7 @@ class IntentOnChainExecutorTest {
             intentVerifier,
             mock(LabContentRetentionService.class)
         );
+        org.springframework.test.util.ReflectionTestUtils.setField(executor, "executionNetwork", "sepolia");
 
         // Create test credentials
         ECKeyPair keyPair = ECKeyPair.create(new BigInteger(TEST_PRIVATE_KEY.substring(2), 16));
@@ -88,6 +96,125 @@ class IntentOnChainExecutorTest {
     @Nested
     @DisplayName("Action Routing Tests")
     class ActionRoutingTests {
+
+        @Test
+        @DisplayName("Each supported action reaches its own payload preflight before any wallet send")
+        void everySupportedActionRoutesToMissingPayloadPreflight() throws Exception {
+            for (String action : java.util.List.of(
+                "LAB_ADD", "LAB_ADD_AND_LIST", "LAB_UPDATE", "LAB_LIST", "LAB_UNLIST", "LAB_DELETE",
+                "LAB_SET_URI", "CANCEL_RESERVATION_REQUEST", "RESERVATION_REQUEST", "DIRECT_BOOKING", "CANCEL_BOOKING"
+            )) {
+                IntentRecord record = new IntentRecord("req-" + action, action, "0xprovider");
+
+                ExecutionResult result = executor.execute(record);
+
+                assertThat(result.success()).as(action).isFalse();
+                assertThat(result.reason()).as(action).isEqualTo("missing_parameters");
+            }
+            verify(institutionalWalletService, times(11)).getInstitutionalCredentials();
+            verifyNoInteractions(txManagerProvider, web3j);
+        }
+
+        @Test
+        @DisplayName("Reservation status avoids chain reads when the action or key cannot support one")
+        void reservationStatusFailsClosedForIrrelevantOrMalformedIdentity() {
+            assertThat(executor.resolveReservationStatus(null)).isNull();
+
+            IntentRecord labAction = new IntentRecord("req-lab", "LAB_LIST", "0xprovider");
+            labAction.setReservationKey("0x" + "12".repeat(32));
+            assertThat(executor.resolveReservationStatus(labAction)).isNull();
+
+            IntentRecord reservationAction = new IntentRecord("req-reservation", "RESERVATION_REQUEST", "0xprovider");
+            assertThat(executor.resolveReservationStatus(reservationAction)).isEqualTo("unknown");
+            reservationAction.setReservationKey("0xnot-a-bytes32-key");
+            assertThat(executor.resolveReservationStatus(reservationAction)).isEqualTo("unknown");
+
+            verifyNoInteractions(walletService, web3j);
+        }
+
+        @Test
+        @DisplayName("A payload whose digest differs from the signed record never reaches transaction submission")
+        void executeRejectsPayloadHashMismatchBeforeResolvingRpcOrTransactionManager() throws Exception {
+            IntentRecord record = new IntentRecord("req-integrity", "LAB_LIST", "0xprovider");
+            ActionIntentPayload payload = new ActionIntentPayload();
+            payload.setLabId(BigInteger.valueOf(42));
+            payload.setExecutor("0x1111111111111111111111111111111111111111");
+            record.setActionPayload(payload);
+            record.setPayloadHash("0x" + "00".repeat(32));
+            when(intentVerifier.computeActionPayloadHash(payload)).thenReturn("0x" + "11".repeat(32));
+
+            ExecutionResult result = executor.execute(record);
+
+            assertThat(result.success()).isFalse();
+            assertThat(result.reason()).startsWith("payload_hash_mismatch");
+            verifyNoInteractions(walletService, txManagerProvider, web3j);
+        }
+
+        @Test
+        @DisplayName("Valid lab publication is preflighted, submitted, and resolved from its mint receipt")
+        void executeSubmitsValidLabPublicationAndExtractsMintedTokenId() throws Exception {
+            String txHash = "0x" + "91".repeat(32);
+            String provider = testCredentials.getAddress();
+            ActionIntentPayload payload = new ActionIntentPayload();
+            payload.setExecutor(provider);
+            payload.setPucHash("0x" + "12".repeat(32));
+            payload.setAssertionHash("0x" + "34".repeat(32));
+            payload.setLabId(BigInteger.valueOf(42));
+            payload.setUri("https://metadata.example/lab.json");
+            payload.setPrice(BigInteger.valueOf(5));
+            IntentRecord record = new IntentRecord("req-add", "LAB_ADD", provider);
+            record.setActionPayload(payload);
+            record.setPayloadHash("0x" + "56".repeat(32));
+            when(intentVerifier.computeActionPayloadHash(payload)).thenReturn(record.getPayloadHash());
+            when(institutionalWalletService.getInstitutionalCredentials()).thenReturn(testCredentials);
+            when(walletService.getWeb3jInstanceForNetwork("sepolia")).thenReturn(web3j);
+
+            TransactionManager transactionManager = mock(TransactionManager.class);
+            when(txManagerProvider.get(web3j, "intent:req-add")).thenReturn(transactionManager);
+            Request<?, EthCall> ethCallRequest = (Request<?, EthCall>) mock(Request.class);
+            EthCall preflight = new EthCall();
+            preflight.setResult("0x");
+            doReturn(ethCallRequest).when(web3j).ethCall(any(), any());
+            when(ethCallRequest.send()).thenReturn(preflight);
+            Request<?, EthGasPrice> gasPriceRequest = (Request<?, EthGasPrice>) mock(Request.class);
+            EthGasPrice gasPrice = new EthGasPrice();
+            gasPrice.setResult("0x3b9aca00");
+            doReturn(gasPriceRequest).when(web3j).ethGasPrice();
+            when(gasPriceRequest.send()).thenReturn(gasPrice);
+            EthSendTransaction broadcast = new EthSendTransaction();
+            broadcast.setResult(txHash);
+            when(transactionManager.sendTransaction(any(), any(), eq(CONTRACT_ADDRESS), any(), eq(BigInteger.ZERO)))
+                .thenReturn(broadcast);
+
+            TransactionReceipt receipt = new TransactionReceipt();
+            receipt.setStatus("0x1");
+            receipt.setBlockNumber("0x4d");
+            receipt.setTransactionHash(txHash);
+            Log mint = new Log();
+            mint.setTopics(java.util.List.of(
+                "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+                "0x" + "0".repeat(64),
+                org.web3j.utils.Numeric.toHexStringWithPrefixZeroPadded(
+                    org.web3j.utils.Numeric.toBigInt(provider), 64
+                ),
+                org.web3j.utils.Numeric.toHexStringWithPrefixZeroPadded(BigInteger.valueOf(42), 64)
+            ));
+            receipt.setLogs(java.util.List.of(mint));
+            Request<?, EthGetTransactionReceipt> receiptRequest = (Request<?, EthGetTransactionReceipt>) mock(Request.class);
+            EthGetTransactionReceipt receiptResponse = new EthGetTransactionReceipt();
+            receiptResponse.setResult(receipt);
+            doReturn(receiptRequest).when(web3j).ethGetTransactionReceipt(txHash);
+            when(receiptRequest.send()).thenReturn(receiptResponse);
+
+            ExecutionResult result = executor.execute(record);
+
+            assertThat(result.success()).isTrue();
+            assertThat(result.txHash()).isEqualTo(txHash);
+            assertThat(result.blockNumber()).isEqualTo(77L);
+            assertThat(result.labId()).isEqualTo("42");
+            verify(web3j).ethCall(any(), any());
+            verify(transactionManager).sendTransaction(any(), eq(GAS_LIMIT), eq(CONTRACT_ADDRESS), any(), eq(BigInteger.ZERO));
+        }
 
         @Test
         @DisplayName("Should return unsupported_action for unknown action")

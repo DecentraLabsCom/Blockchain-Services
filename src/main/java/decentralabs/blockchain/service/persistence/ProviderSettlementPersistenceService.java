@@ -490,7 +490,11 @@ public class ProviderSettlementPersistenceService {
             case APPROVE -> "UPDATE provider_settlement_operations SET status='MINED', transaction_hash=?, block_number=?, block_hash=?, chain_actor=? WHERE action='APPROVE' AND claim_id_hash=? AND approval_reference_hash=? AND status <> 'PROJECTED'";
             case PAY -> "UPDATE provider_settlement_operations SET status='MINED', transaction_hash=?, block_number=?, block_hash=?, chain_actor=? WHERE action='PAY' AND claim_id_hash=? AND payment_reference_hash=? AND status <> 'PROJECTED'";
         };
-        jdbcTemplate.update(sql, transactionHash, blockNumber, blockHash, chainActor, claimIdHash, referenceHash);
+        if (action == ProviderSettlementOperation.Action.SUBMIT) {
+            jdbcTemplate.update(sql, transactionHash, blockNumber, blockHash, chainActor, claimIdHash);
+        } else {
+            jdbcTemplate.update(sql, transactionHash, blockNumber, blockHash, chainActor, claimIdHash, referenceHash);
+        }
     }
 
     public Optional<ProviderInvoiceRecord> findInvoiceByClaimId(String claimId) {
