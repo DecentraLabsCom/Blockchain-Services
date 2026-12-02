@@ -2,7 +2,6 @@ package decentralabs.blockchain.security;
 
 import decentralabs.blockchain.service.BackendUrlResolver;
 import decentralabs.blockchain.util.GatewayIdentity;
-import decentralabs.blockchain.util.LogSanitizer;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -74,15 +73,7 @@ public class LocalhostOnlyFilter extends OncePerRequestFilter {
         @Nonnull FilterChain filterChain
     ) throws ServletException, IOException {
 
-        String path = LogSanitizer.sanitize(request.getServletPath());
-        String clientIp = LogSanitizer.sanitize(
-            request.getRemoteAddr() != null ? request.getRemoteAddr() : ""
-        );
-        
-        // Both values are sanitized before logging; CodeQL does not model this
-        // project-local sanitizer.
-        // codeql[java/log-injection]
-        log.debug("LocalhostOnlyFilter: path={}, clientIp={}", path, clientIp);
+        log.debug("LocalhostOnlyFilter: checking request");
 
         if (marketplaceBillingReadsEnabled && isMarketplaceBillingReadRequest(request)) {
             // FundingController performs the cryptographic JWT and scope
@@ -96,7 +87,7 @@ public class LocalhostOnlyFilter extends OncePerRequestFilter {
         boolean localRouteAllowed = !requiresLocalhost(request)
             || adminNetworkAccessPolicy.isRequestAllowed(request, () -> hasValidRouteToken(request));
         if (!localRouteAllowed) {
-            log.warn("Blocked non-localhost request: path={}, clientIp={}", path, clientIp);
+            log.warn("Blocked non-localhost request");
             response.sendError(HttpServletResponse.SC_FORBIDDEN,
                 "Endpoint is available from localhost only");
             return;

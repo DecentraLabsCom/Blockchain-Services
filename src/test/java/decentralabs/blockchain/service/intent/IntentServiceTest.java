@@ -198,16 +198,15 @@ class IntentServiceTest {
         );
         expiredExecution.setStatus(IntentStatus.IN_PROGRESS);
         expiredExecution.setExpiresAt(now - 1);
-        IntentRecord oldTerminal = new IntentRecord("old-terminal", IntentAction.LAB_LIST.getWireValue(), "provider");
-        oldTerminal.setStatus(IntentStatus.FAILED);
+        when(persistenceService.findPending()).thenReturn(
+            List.of(expiredQueued, expiredRegistration, expiredExecution)
+        );
+        service.loadPendingIntents();
+        service.updateFromOnChain("old-terminal", IntentStatus.FAILED.getWireValue(), null, null, null, null, null);
+        IntentRecord oldTerminal = service.findByRequestId("old-terminal").orElseThrow();
         oldTerminal.setSigner("0xsigner");
         oldTerminal.setNonce(7L);
         oldTerminal.setUpdatedAt(Instant.now().minusSeconds(7200));
-
-        service.getQueuedIntents().put(expiredQueued.getRequestId(), expiredQueued);
-        service.getQueuedIntents().put(expiredRegistration.getRequestId(), expiredRegistration);
-        service.getQueuedIntents().put(expiredExecution.getRequestId(), expiredExecution);
-        service.getQueuedIntents().put(oldTerminal.getRequestId(), oldTerminal);
 
         service.reconcile();
 
@@ -217,7 +216,7 @@ class IntentServiceTest {
         assertEquals(IntentStatus.REJECTED, expiredRegistration.getStatus());
         assertEquals(IntentStatus.REJECTED, expiredExecution.getStatus());
         assertFalse(service.getQueuedIntents().containsKey(oldTerminal.getRequestId()));
-        verify(persistenceService).upsert(expiredQueued);
+        verify(persistenceService, times(2)).upsert(expiredQueued);
         verify(persistenceService).upsert(expiredRegistration);
         verify(persistenceService).upsert(expiredExecution);
         verify(webhookService).notify(expiredQueued);
@@ -1292,6 +1291,10 @@ class IntentServiceTest {
         void shouldReturnEmptyMapInitially() {
             Map<String, IntentRecord> queued = service.getQueuedIntents();
             assertTrue(queued.isEmpty());
+            assertThrows(
+                UnsupportedOperationException.class,
+                () -> queued.put("external-mutation", new IntentRecord("external-mutation", null, null))
+            );
         }
     }
 

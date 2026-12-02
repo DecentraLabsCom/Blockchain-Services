@@ -1278,8 +1278,8 @@ public class IntentService {
         return value == null || value.isBlank();
     }
 
-    public Map<String, IntentRecord> getQueuedIntents() {
-        return intents;
+    Map<String, IntentRecord> getQueuedIntents() {
+        return Map.copyOf(intents);
     }
 
     public Optional<IntentRecord> findByRequestId(String requestId) {
