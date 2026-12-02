@@ -1,5 +1,6 @@
 package decentralabs.blockchain.service.auth;
 
+import com.google.common.net.InternetDomainName;
 import okhttp3.CipherSuite;
 import okhttp3.ConnectionSpec;
 import okhttp3.OkHttpClient;
@@ -845,7 +846,23 @@ public class SamlValidationService {
         if (!domain.matches("^[a-z0-9.-]+$")) {
             return null;
         }
-        return domain;
+
+        try {
+            InternetDomainName parsed = InternetDomainName.from(domain);
+            if (parsed.hasPublicSuffix()) {
+                return parsed.isUnderPublicSuffix()
+                    ? parsed.topPrivateDomain().toString()
+                    : null;
+            }
+
+            // Match tldts's unknown-suffix fallback: keep the final two labels.
+            String[] labels = domain.split("\\.");
+            return InternetDomainName.isValid(domain) && labels.length >= 2
+                ? labels[labels.length - 2] + "." + labels[labels.length - 1]
+                : null;
+        } catch (IllegalArgumentException | IllegalStateException ex) {
+            return null;
+        }
     }
     
     private String extractIssuer(Element assertion) {

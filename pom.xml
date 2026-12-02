@@ -107,6 +107,13 @@
             <version>6.1.0</version>
         </dependency>
 
+        <!-- Public Suffix List parsing for canonical institutional domains -->
+        <dependency>
+            <groupId>com.google.guava</groupId>
+            <artifactId>guava</artifactId>
+            <version>33.8.0-jre</version>
+        </dependency>
+
         <!-- Bouncy Castle for cryptographic operations -->
         <dependency>
             <groupId>org.bouncycastle</groupId>
