@@ -142,6 +142,11 @@ the application-level fallback.
 
 Signature verification happens before attributes are returned. The service then derives the stable PUC from `eduPersonPrincipalName` and/or `eduPersonTargetedID`, and resolves institution affiliation from `schacHomeOrganization`, scoped affiliation or email. Missing issuer, an untrusted issuer, blocked metadata, absent certificates, invalid signatures or missing PUC identity are authentication failures.
 
+Institution domains are resolved to their registrable domain using public-suffix
+data before the backend compares the SAML identity with Marketplace's institution
+key. A department subdomain such as `dept.example.edu` therefore uses the
+institution key `example.edu`.
+
 The service is used by `POST /auth/saml/session` to validate the fresh SAML
 assertion during the Marketplace callback and issue the backend-owned
 institutional session credential. Reservation, intent, cancellation, check-in
