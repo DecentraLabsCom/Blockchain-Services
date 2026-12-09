@@ -2,6 +2,7 @@ package decentralabs.blockchain.controller.health;
 
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
@@ -15,6 +16,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.SQLException;
+import java.util.Map;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -346,6 +348,22 @@ class HealthControllerTest {
                 .andExpect(status().isServiceUnavailable())
                 .andExpect(jsonPath("$.contract_events_dead_letter").value(2))
                 .andExpect(jsonPath("$.contract_events_orphaned").value(0));
+        }
+
+        @Test
+        void onlyUnreconciledOrphansDegradeHealth() throws Exception {
+            setupHealthyEnvironment();
+            when(jdbcTemplate.queryForMap(contains("c.last_processed_block < j.block_number")))
+                .thenReturn(Map.of("orphaned", 2, "pending", 1), Map.of("orphaned", 2, "pending", 0));
+
+            mockMvc.perform(get("/health"))
+                .andExpect(status().isServiceUnavailable())
+                .andExpect(jsonPath("$.contract_events_orphaned").value(2))
+                .andExpect(jsonPath("$.contract_events_reorg_pending").value(1));
+            mockMvc.perform(get("/health"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.contract_events_orphaned").value(2))
+                .andExpect(jsonPath("$.contract_events_reorg_pending").value(0));
         }
 
         @Test
@@ -681,6 +699,8 @@ class HealthControllerTest {
         lenient().when(jdbcTemplateProvider.getIfAvailable()).thenReturn(jdbcTemplate);
         lenient().when(jdbcTemplate.queryForObject(anyString(), eq(Integer.class))).thenReturn(0);
         lenient().when(jdbcTemplate.queryForObject("SELECT 1", Integer.class)).thenReturn(1);
+        lenient().when(jdbcTemplate.queryForMap(contains("c.last_processed_block < j.block_number")))
+            .thenReturn(Map.of("orphaned", 0, "pending", 0));
         lenient().when(reservationAvailabilityLockService.healthSnapshot()).thenReturn(
             new DistributedReservationAvailabilityLockService.LockHealthSnapshot(
                 true, 1.25, 0, 0, 0

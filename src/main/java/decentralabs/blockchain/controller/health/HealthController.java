@@ -108,7 +108,7 @@ public class HealthController {
             HealthCount sessionStartedFailed = databaseUp ? countFailedSessionStartedTransactions() : unavailable;
             HealthCount institutionalTransactionsStuck = databaseUp ? countInstitutionalTransactionBlockers() : unavailable;
             HealthCount contractEventsDeadLetter = databaseUp ? countContractEvents("status = 'DEAD_LETTER'") : unavailable;
-            HealthCount contractEventsOrphaned = databaseUp ? countContractEvents("canonical_status = 'ORPHANED'") : unavailable;
+            ReorgCounts reorgs = databaseUp ? countContractEventReorgs() : new ReorgCounts(unavailable, unavailable);
             HealthCount reservationConfirmationsPending = databaseUp
                 ? countPendingReservationConfirmations()
                 : unavailable;
@@ -119,7 +119,8 @@ public class HealthController {
             putHealthCount(healthStatus, queueHealthErrors, "session_started_failed", sessionStartedFailed);
             putHealthCount(healthStatus, queueHealthErrors, "institutional_transactions_stuck", institutionalTransactionsStuck);
             putHealthCount(healthStatus, queueHealthErrors, "contract_events_dead_letter", contractEventsDeadLetter);
-            putHealthCount(healthStatus, queueHealthErrors, "contract_events_orphaned", contractEventsOrphaned);
+            putHealthCount(healthStatus, queueHealthErrors, "contract_events_orphaned", reorgs.orphaned());
+            putHealthCount(healthStatus, queueHealthErrors, "contract_events_reorg_pending", reorgs.pending());
             putHealthCount(
                 healthStatus,
                 queueHealthErrors,
@@ -173,7 +174,8 @@ public class HealthController {
             && zeroCount(status.get("session_started_failed"))
             && zeroCount(status.get("institutional_transactions_stuck"))
             && zeroCount(status.get("contract_events_dead_letter"))
-            && zeroCount(status.get("contract_events_orphaned"))
+            && knownCount(status.get("contract_events_orphaned"))
+            && zeroCount(status.get("contract_events_reorg_pending"))
             && knownCount(status.get("reservation_confirmations_pending"));
 
         if (!rpcUp || !authSigningReady || !marketplaceReady || !dbUp || !walletConfigured
@@ -324,6 +326,31 @@ public class HealthController {
         );
     }
 
+    private ReorgCounts countContractEventReorgs() {
+        JdbcTemplate jdbcTemplate = jdbcTemplateProvider.getIfAvailable();
+        if (jdbcTemplate == null) {
+            return ReorgCounts.unavailable(DATABASE_UNAVAILABLE);
+        }
+        try {
+            // A successful canonical replay can advance the cursor without finding a replacement log.
+            Map<String, Object> counts = jdbcTemplate.queryForMap("""
+                SELECT COUNT(*) AS orphaned,
+                       COUNT(CASE WHEN c.last_processed_block_hash IS NULL
+                                    OR c.last_processed_block < j.block_number
+                                    OR c.updated_at < j.updated_at THEN 1 END) AS pending
+                FROM contract_event_journal j
+                LEFT JOIN contract_event_cursor c ON c.chain_id = j.chain_id
+                    AND c.contract_address = j.contract_address AND c.event_signature = j.event_signature
+                WHERE j.canonical_status = 'ORPHANED'
+                """);
+            return new ReorgCounts(
+                HealthCount.success(((Number) counts.get("orphaned")).intValue()),
+                HealthCount.success(((Number) counts.get("pending")).intValue()));
+        } catch (Exception e) {
+            return ReorgCounts.unavailable(queueQueryError(jdbcTemplate, "45", e));
+        }
+    }
+
     private HealthCount countPendingReservationConfirmations() {
         return countHealthRows(
             "SELECT COUNT(*) FROM lab_reservations WHERE status = 'PENDING'",
@@ -344,12 +371,16 @@ public class HealthController {
             }
             return HealthCount.success(count);
         } catch (Exception e) {
-            String error = isMissingSchemaObject(e) && isMigrationMissing(jdbcTemplate, requiredMigration)
-                ? MIGRATION_MISSING
-                : QUERY_FAILED;
-            log.warn("Durable queue health check failed ({}): {}", error, e.getMessage());
-            return HealthCount.failure(error);
+            return HealthCount.failure(queueQueryError(jdbcTemplate, requiredMigration, e));
         }
+    }
+
+    private String queueQueryError(JdbcTemplate jdbcTemplate, String requiredMigration, Exception exception) {
+        String error = isMissingSchemaObject(exception) && isMigrationMissing(jdbcTemplate, requiredMigration)
+            ? MIGRATION_MISSING
+            : QUERY_FAILED;
+        log.warn("Durable queue health check failed ({}): {}", error, exception.getMessage());
+        return error;
     }
 
     private boolean isMigrationMissing(JdbcTemplate jdbcTemplate, String requiredMigration) {
@@ -402,6 +433,13 @@ public class HealthController {
             current = current.getCause();
         }
         return false;
+    }
+
+    private record ReorgCounts(HealthCount orphaned, HealthCount pending) {
+        private static ReorgCounts unavailable(String error) {
+            HealthCount unavailable = HealthCount.failure(error);
+            return new ReorgCounts(unavailable, unavailable);
+        }
     }
 
     private record HealthCount(Integer count, String error) {

@@ -18,6 +18,8 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.web3j.abi.EventEncoder;
 import org.web3j.abi.datatypes.Event;
 import org.web3j.protocol.Web3j;
@@ -96,6 +98,7 @@ public class EventPollingFallbackService {
 
     /** Optional only for isolated deployments; production event listening requires it. */
     private final JdbcTemplate jdbcTemplate;
+    private final TransactionTemplate transactions;
 
     /** Active subscriptions for cleanup */
     private final Map<String, Disposable> activeSubscriptions = new ConcurrentHashMap<>();
@@ -108,8 +111,9 @@ public class EventPollingFallbackService {
     private volatile BigInteger chainId = BigInteger.ZERO;
     private volatile boolean started = false;
 
-    EventPollingFallbackService(JdbcTemplate jdbcTemplate) {
+    EventPollingFallbackService(JdbcTemplate jdbcTemplate, PlatformTransactionManager transactionManager) {
         this.jdbcTemplate = jdbcTemplate;
+        this.transactions = transactionManager == null ? null : new TransactionTemplate(transactionManager);
     }
 
     /**
@@ -136,9 +140,9 @@ public class EventPollingFallbackService {
         registeredEvents.put(signature, registration);
 
         // Prefer the durable cursor. The configured start block is only the initial baseline.
-        BigInteger durableCursor = loadDurableCursor(signature);
+        EventCursor durableCursor = loadDurableCursor(signature);
         if (durableCursor != null) {
-            lastProcessedBlock.put(signature, durableCursor);
+            lastProcessedBlock.put(signature, durableCursor.blockNumber());
         } else if (startBlock != null) {
             lastProcessedBlock.put(signature, startBlock);
         } else {
@@ -316,8 +320,10 @@ public class EventPollingFallbackService {
             }
             int effectiveLookback = Math.max(0, lookbackBlocks);
             int effectiveRange = Math.max(1, maxBlockRange);
-            BigInteger lastBlock = loadDurableCursor(registration.signature);
-            if (lastBlock != null) {
+            EventCursor cursor = loadDurableCursor(registration.signature);
+            BigInteger lastBlock;
+            if (cursor != null) {
+                lastBlock = cursor.blockNumber();
                 lastProcessedBlock.put(registration.signature, lastBlock);
             } else {
                 lastBlock = lastProcessedBlock.get(registration.signature);
@@ -407,9 +413,9 @@ public class EventPollingFallbackService {
                 return;
             }
 
-            persistCursor(registration.signature, toBlock);
-            lastProcessedBlock.merge(registration.signature, toBlock,
-                (current, candidate) -> current.compareTo(candidate) >= 0 ? current : candidate);
+            if (persistCursor(registration.signature, cursor, toBlock)) {
+                lastProcessedBlock.put(registration.signature, toBlock);
+            }
 
             if (processed > 0) {
                 log.info("Polling recovered {} '{}' events from blocks {}-{}",
@@ -754,44 +760,52 @@ public class EventPollingFallbackService {
         return Math.max(1, maxProcessingAttempts);
     }
 
-    private BigInteger loadDurableCursor(String eventSignature) {
+    private EventCursor loadDurableCursor(String eventSignature) {
         if (jdbcTemplate == null || contractAddress == null || contractAddress.isBlank()) {
             return null;
         }
         return jdbcTemplate.query(
-            "SELECT last_processed_block FROM contract_event_cursor WHERE chain_id=? AND contract_address=? AND event_signature=?",
+            "SELECT last_processed_block, last_processed_block_hash FROM contract_event_cursor "
+                + "WHERE chain_id=? AND contract_address=? AND event_signature=?",
             ps -> {
                 ps.setBigDecimal(1, new java.math.BigDecimal(chainId));
                 ps.setString(2, contractAddress.trim().toLowerCase(Locale.ROOT));
                 ps.setString(3, eventSignature);
             },
-            (rs, rowNum) -> new BigInteger(rs.getString(1))
+            (rs, rowNum) -> new EventCursor(new BigInteger(rs.getString(1)), rs.getString(2))
         ).stream().findFirst().orElse(null);
     }
 
-    private void persistCursor(String eventSignature, BigInteger blockNumber) {
+    private boolean persistCursor(String eventSignature, EventCursor previous, BigInteger blockNumber) {
         if (jdbcTemplate == null || contractAddress == null || contractAddress.isBlank()) {
-            return;
+            return true;
         }
         String blockHash = canonicalBlockHash(blockNumber);
         if (blockHash == null) {
             log.warn("Not advancing event cursor at block {} because canonical block hash is unavailable", blockNumber);
-            return;
+            return false;
         }
-        jdbcTemplate.update(
+        // A poll that started before another worker rewound the cursor cannot complete that replay.
+        if (previous != null) {
+            return jdbcTemplate.update("""
+                UPDATE contract_event_cursor
+                   SET last_processed_block=?, last_processed_block_hash=?, updated_at=CURRENT_TIMESTAMP
+                 WHERE chain_id=? AND contract_address=? AND event_signature=? AND last_processed_block=?
+                   AND (last_processed_block_hash=? OR (last_processed_block_hash IS NULL AND ? IS NULL))
+                """, blockNumber, blockHash, chainId, normalizedContractAddress(), eventSignature,
+                previous.blockNumber(), previous.blockHash(), previous.blockHash()) > 0;
+        }
+        return jdbcTemplate.update(
             "INSERT INTO contract_event_cursor "
                 + "(chain_id, contract_address, event_signature, last_processed_block, last_processed_block_hash, updated_at) "
                 + "VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP) "
-                + "ON DUPLICATE KEY UPDATE "
-                + "last_processed_block=GREATEST(last_processed_block, VALUES(last_processed_block)), "
-                + "last_processed_block_hash=IF(last_processed_block <= VALUES(last_processed_block), VALUES(last_processed_block_hash), last_processed_block_hash), "
-                + "updated_at=CURRENT_TIMESTAMP",
+                + "ON DUPLICATE KEY UPDATE last_processed_block=last_processed_block",
             chainId,
             contractAddress.trim().toLowerCase(Locale.ROOT),
             eventSignature,
             blockNumber,
             blockHash
-        );
+        ) > 0;
     }
 
     private String canonicalBlockHash(BigInteger blockNumber) {
@@ -841,57 +855,38 @@ public class EventPollingFallbackService {
         );
 
         for (JournalBlock journalBlock : blocks) {
-            CanonicalState state = canonicalState(journalBlock.blockHash(), journalBlock.blockNumber());
-            if (state == CanonicalState.UNKNOWN) {
+            String currentHash = canonicalBlockHash(journalBlock.blockNumber());
+            if (currentHash == null) {
                 return false;
             }
-            if (state == CanonicalState.ORPHANED) {
+            if (!journalBlock.blockHash().equalsIgnoreCase(currentHash)) {
                 markOrphaned(registration, journalBlock);
             }
         }
         return true;
     }
 
-    private CanonicalState canonicalState(String blockHash, BigInteger blockNumber) {
-        try {
-            EthBlock response = web3j.ethGetBlockByHash(blockHash, false).send();
-            EthBlock.Block block = response == null ? null : response.getBlock();
-            if (block == null || block.getHash() == null || block.getNumber() == null) {
-                return CanonicalState.ORPHANED;
-            }
-            return blockHash.equalsIgnoreCase(block.getHash()) && blockNumber.equals(block.getNumber())
-                ? CanonicalState.CANONICAL
-                : CanonicalState.ORPHANED;
-        } catch (Exception ex) {
-            log.warn("Unable to reconcile canonical block {}: {}", blockNumber, ex.getMessage());
-            return CanonicalState.UNKNOWN;
-        }
-    }
-
     private void markOrphaned(EventRegistration registration, JournalBlock journalBlock) {
-        int updated = jdbcTemplate.update(
-            "UPDATE contract_event_journal SET status='ORPHANED', canonical_status='ORPHANED', "
-                + "lease_id=NULL, last_error=?, updated_at=CURRENT_TIMESTAMP "
-                + "WHERE chain_id=? AND contract_address=? AND event_signature=? "
-                + "AND block_number=? AND block_hash=?",
-            "block hash is no longer canonical",
-            journalBlock.chainId(),
-            normalizedContractAddress(),
-            registration.signature,
-            new java.math.BigDecimal(journalBlock.blockNumber()),
-            journalBlock.blockHash()
-        );
+        String address = normalizedContractAddress();
+        int updated = transactions.execute(status -> {
+            int orphaned = jdbcTemplate.update("""
+                UPDATE contract_event_journal SET status='ORPHANED', canonical_status='ORPHANED',
+                    lease_id=NULL, last_error='block hash is no longer canonical', updated_at=CURRENT_TIMESTAMP
+                WHERE chain_id=? AND contract_address=? AND event_signature=?
+                    AND block_number=? AND block_hash=? AND canonical_status='CANONICAL'
+                """, journalBlock.chainId(), address, registration.signature,
+                journalBlock.blockNumber(), journalBlock.blockHash());
+            if (orphaned > 0) {
+                jdbcTemplate.update("""
+                    UPDATE contract_event_cursor
+                    SET last_processed_block=?, last_processed_block_hash=NULL, updated_at=CURRENT_TIMESTAMP
+                    WHERE chain_id=? AND contract_address=? AND event_signature=? AND last_processed_block >= ?
+                    """, journalBlock.blockNumber().subtract(BigInteger.ONE), journalBlock.chainId(),
+                    address, registration.signature, journalBlock.blockNumber());
+            }
+            return orphaned;
+        });
         if (updated > 0) {
-            jdbcTemplate.update(
-                "UPDATE contract_event_cursor SET last_processed_block=?, last_processed_block_hash=NULL "
-                    + "WHERE chain_id=? AND contract_address=? AND event_signature=? "
-                    + "AND last_processed_block >= ?",
-                journalBlock.blockNumber().subtract(BigInteger.ONE),
-                journalBlock.chainId(),
-                normalizedContractAddress(),
-                registration.signature,
-                journalBlock.blockNumber()
-            );
             log.error(
                 "Contract event reorg detected for '{}' at block {} (hash={}); cursor rewound",
                 registration.eventName,
@@ -956,11 +951,7 @@ public class EventPollingFallbackService {
         }
     }
 
-    private enum CanonicalState {
-        CANONICAL,
-        ORPHANED,
-        UNKNOWN
-    }
+    private record EventCursor(BigInteger blockNumber, String blockHash) { }
 
     private enum DurableClaimState {
         CLAIMED,

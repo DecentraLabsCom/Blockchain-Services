@@ -69,7 +69,7 @@ public class SessionStartedOnChainClient {
     @Value("${contract.address}")
     private String contractAddress;
 
-    @Value("${ethereum.gas.limit.session-started:600000}")
+    @Value("${ethereum.gas.limit.session-started:1000000}")
     private BigInteger gasLimit;
 
     @Value("${ethereum.gas.price.default:1}")

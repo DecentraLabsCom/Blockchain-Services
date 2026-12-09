@@ -25,6 +25,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.embedded.EmbeddedDatabase;
 import org.springframework.jdbc.datasource.embedded.EmbeddedDatabaseBuilder;
 import org.springframework.jdbc.datasource.embedded.EmbeddedDatabaseType;
@@ -56,6 +57,7 @@ class ContractEventJournalRecoveryIntegrationTest {
     private final Map<Long, String> canonicalBlocks = new HashMap<>();
     private List<EthLog.LogObject> publishedLogs = List.of();
     private String unavailableBlock;
+    private boolean logsUnavailable;
     private long head;
     private Web3j web3j;
     private EmbeddedDatabase database;
@@ -67,17 +69,7 @@ class ContractEventJournalRecoveryIntegrationTest {
             .setName("event-journal-" + UUID.randomUUID() + ";MODE=MySQL").build();
         new ResourceDatabasePopulator(new ClassPathResource("db/migration/V40__durable_contract_event_journal.sql"))
             .execute(database);
-        jdbc = new JdbcTemplate(database) {
-            @Override
-            public int update(String sql, Object... arguments) {
-                // MySQL's scalar IF function is expressed as CASE for this embedded database.
-                String compatibleSql = sql.replace(
-                    "IF(last_processed_block <= VALUES(last_processed_block), VALUES(last_processed_block_hash), last_processed_block_hash)",
-                    "CASE WHEN last_processed_block <= VALUES(last_processed_block) THEN VALUES(last_processed_block_hash) "
-                        + "ELSE last_processed_block_hash END");
-                return super.update(compatibleSql, arguments);
-            }
-        };
+        jdbc = new JdbcTemplate(database);
         // Apply V45 to the empty V40 schema with one ALTER operation per statement for H2.
         jdbc.execute("ALTER TABLE contract_event_journal ADD chain_id DECIMAL(65, 0) NOT NULL");
         jdbc.execute("ALTER TABLE contract_event_journal ADD block_hash VARCHAR(128) NOT NULL");
@@ -105,12 +97,12 @@ class ContractEventJournalRecoveryIntegrationTest {
             Request<?, ?> request = call.getArgument(0);
             String selector = (String) request.getParams().getFirst();
             if (request.getMethod().equals("eth_getBlockByHash")) {
-                if (selector.equals(unavailableBlock)) throw new IOException("RPC timeout for block hash");
                 return canonicalBlocks.entrySet().stream()
                     .filter(entry -> entry.getValue().equals(selector))
                     .findFirst().map(entry -> block(entry.getKey(), selector)).orElseGet(EthBlock::new);
             }
             long number = Numeric.decodeQuantity(selector).longValueExact();
+            if (Long.toString(number).equals(unavailableBlock)) throw new IOException("RPC timeout for block number");
             return block(number, canonicalBlocks.get(number));
         });
         when(rpc.send(any(Request.class), eq(EthLog.class))).thenAnswer(call -> {
@@ -121,6 +113,7 @@ class ContractEventJournalRecoveryIntegrationTest {
             long from = Numeric.decodeQuantity(filter.getFromBlock().getValue()).longValueExact();
             long through = Numeric.decodeQuantity(filter.getToBlock().getValue()).longValueExact();
             queriedRanges.add(new BlockRange(from, through));
+            if (logsUnavailable) throw new IOException("RPC timeout for logs");
             EthLog response = new EthLog();
             var matchingLogs = publishedLogs.stream().filter(log -> {
                 long number = log.getBlockNumber().longValueExact();
@@ -199,7 +192,7 @@ class ContractEventJournalRecoveryIntegrationTest {
         assertThat(event(original)).containsEntry("status", "DONE");
         assertThat(cursor()).containsExactly(BigDecimal.valueOf(FIRST_BLOCK));
 
-        unavailableBlock = original;
+        unavailableBlock = Long.toString(FIRST_BLOCK);
         canonicalBlocks.put(FIRST_BLOCK, replacement);
         publishedLogs = List.of(log(FIRST_BLOCK, replacement, 11));
         poll(service);
@@ -220,8 +213,35 @@ class ContractEventJournalRecoveryIntegrationTest {
             .isEqualTo(replacement);
     }
 
+    @Test
+    void cursorProvesReplayOnlyAfterSuccessfullyScanningTheReplacementBlock() {
+        String original = hash(1);
+        String replacement = hash(2);
+        head = FIRST_BLOCK + 2;
+        canonicalBlocks.put(FIRST_BLOCK, original);
+        publishedLogs = List.of(log(FIRST_BLOCK, original, 11));
+        var service = start(log -> { });
+        poll(service);
+
+        canonicalBlocks.put(FIRST_BLOCK, replacement);
+        publishedLogs = List.of();
+        logsUnavailable = true;
+        poll(service);
+        assertThat(event(original)).containsEntry("canonical_status", "ORPHANED");
+        assertThat(cursor()).containsExactly(BigDecimal.valueOf(FIRST_BLOCK - 1));
+        assertThat(jdbc.queryForObject("SELECT last_processed_block_hash FROM contract_event_cursor", String.class))
+            .isNull();
+
+        logsUnavailable = false;
+        poll(service);
+        assertThat(cursor()).containsExactly(BigDecimal.valueOf(FIRST_BLOCK));
+        assertThat(jdbc.queryForObject("SELECT last_processed_block_hash FROM contract_event_cursor", String.class))
+            .isEqualTo(replacement);
+        assertThat(event(original)).containsEntry("canonical_status", "ORPHANED");
+    }
+
     private EventPollingFallbackService start(Consumer<Log> handler) {
-        var service = new EventPollingFallbackService(jdbc);
+        var service = new EventPollingFallbackService(jdbc, new DataSourceTransactionManager(database));
         ReflectionTestUtils.setField(service, "requiredConfirmations", 2);
         ReflectionTestUtils.setField(service, "lookbackBlocks", 10);
         ReflectionTestUtils.setField(service, "maxBlockRange", 10);

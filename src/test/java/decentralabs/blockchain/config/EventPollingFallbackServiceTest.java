@@ -37,7 +37,7 @@ class EventPollingFallbackServiceTest {
 
     @BeforeEach
     void setUp() {
-        service = new EventPollingFallbackService(null);
+        service = new EventPollingFallbackService(null, null);
         ReflectionTestUtils.setField(service, "pollingEnabled", false);
         ReflectionTestUtils.setField(service, "websocketEnabled", false);
         ReflectionTestUtils.setField(service, "pollingIntervalSeconds", 1);

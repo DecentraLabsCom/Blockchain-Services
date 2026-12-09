@@ -59,7 +59,8 @@ Interpret the results as follows:
 The main queue counters are `nonce_backlog`, `access_deliveries_stuck`,
 `session_started_unknown`, `session_started_failed`,
 `institutional_transactions_stuck`, `contract_events_dead_letter` and
-`contract_events_orphaned`. Prometheus/Actuator metrics should be monitored
+`contract_events_reorg_pending`. The `contract_events_orphaned` counter also
+includes recovered events retained in the journal. Prometheus/Actuator metrics should be monitored
 separately for provider receivable pagination and listener errors.
 
 ## 3. Durable transaction incidents
@@ -95,6 +96,9 @@ For every row, capture `event_name`, `transaction_hash`, `block_number`,
   dependency or ABI/configuration problem before attempting a reviewed replay.
 - `ORPHANED` means a previously observed block was invalidated by a reorg. The
   listener rewinds the cursor and reconciles the replacement canonical range.
+  Health stays degraded while the cursor for the same chain, contract and event
+  still lacks a canonical scan through the affected block. A recovered range
+  can contain no replacement log.
 - A missing database count or a query error is not an empty queue; restore the
   database connection and repeat the check.
 
