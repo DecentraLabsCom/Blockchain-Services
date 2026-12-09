@@ -615,10 +615,6 @@ public class InstitutionalTransactionOutboxService {
         );
     }
 
-    private void updateTerminal(Attempt attempt, String status, String error) {
-        updateTerminal(attempt, status, error, null);
-    }
-
     private void updateTerminal(Attempt attempt, String status, String error, String minedTxHash) {
         if (jdbcTemplate == null || attempt == null) {
             return;
