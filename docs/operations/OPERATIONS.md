@@ -63,6 +63,14 @@ The main queue counters are `nonce_backlog`, `access_deliveries_stuck`,
 includes recovered events retained in the journal. Prometheus/Actuator metrics should be monitored
 separately for provider receivable pagination and listener errors.
 
+`institutional_transactions_gas_funding_required` is a subset of the stuck
+institutional transaction queue whose last broadcast error reports insufficient
+native funds for gas or fees. Fund the signing wallet on the network recorded
+for the affected outbox entries. Entries in `STUCK_UNKNOWN` require the durable
+transaction recovery procedure after funding. This counter is diagnostic;
+`institutional_transactions_stuck` keeps readiness degraded until the blocker
+is resolved.
+
 ## 3. Durable transaction incidents
 
 `SUBMITTED`, `REPLACEMENT_PENDING` and `STUCK_UNKNOWN` rows form a wallet/nonce

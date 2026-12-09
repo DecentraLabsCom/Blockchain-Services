@@ -336,6 +336,26 @@ class HealthControllerTest {
         }
 
         @Test
+        @DisplayName("Should expose insufficient native gas for a stuck institutional transaction")
+        void shouldExposeGasFundingRequiredWhileHealthRemainsDegraded() throws Exception {
+            setupHealthyEnvironment();
+            when(jdbcTemplate.queryForObject(
+                org.mockito.ArgumentMatchers.contains("institutional_transaction_outbox WHERE"),
+                eq(Integer.class)
+            )).thenReturn(1);
+            when(jdbcTemplate.queryForObject(
+                org.mockito.ArgumentMatchers.contains("LOWER(last_error)"),
+                eq(Integer.class)
+            )).thenReturn(1);
+
+            mockMvc.perform(get("/health"))
+                .andExpect(status().isServiceUnavailable())
+                .andExpect(jsonPath("$.status").value("DEGRADED"))
+                .andExpect(jsonPath("$.institutional_transactions_stuck").value(1))
+                .andExpect(jsonPath("$.institutional_transactions_gas_funding_required").value(1));
+        }
+
+        @Test
         @DisplayName("Should expose contract-event dead letters and degrade health")
         void shouldExposeContractEventDeadLetters() throws Exception {
             setupHealthyEnvironment();

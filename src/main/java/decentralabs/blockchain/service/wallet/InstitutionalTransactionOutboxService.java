@@ -401,7 +401,24 @@ public class InstitutionalTransactionOutboxService {
     }
 
     public void markStuckUnknown(Attempt attempt, String error) {
-        updateTerminal(attempt, "STUCK_UNKNOWN", truncate(error));
+        if (jdbcTemplate == null || attempt == null) {
+            return;
+        }
+        String truncatedError = truncate(error);
+        jdbcTemplate.update(
+            """
+            UPDATE institutional_transaction_outbox
+            SET last_error = CASE
+                    WHEN status = 'STUCK_UNKNOWN' THEN COALESCE(last_error, ?)
+                    WHEN last_error IS NULL OR last_error = '' THEN ?
+                    ELSE CONCAT(?, ' | Last recorded broadcast error: ', LEFT(last_error, 500))
+                END,
+                status = 'STUCK_UNKNOWN', version = version + 1, updated_at = CURRENT_TIMESTAMP
+            WHERE id = ? AND status IN ('RESERVED', 'PREPARED', 'RETRYABLE', 'SUBMITTED', 'REPLACEMENT_PENDING', 'STUCK_UNKNOWN')
+              AND version = ?
+            """,
+            truncatedError, truncatedError, truncatedError, attempt.id(), attempt.version()
+        );
     }
 
     public void markReplacementPending(Attempt attempt, String error) {

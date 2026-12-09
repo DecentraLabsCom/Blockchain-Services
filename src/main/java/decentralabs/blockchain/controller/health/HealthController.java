@@ -107,6 +107,9 @@ public class HealthController {
             HealthCount sessionStartedUnknown = databaseUp ? countUnknownSessionStartedTransactions() : unavailable;
             HealthCount sessionStartedFailed = databaseUp ? countFailedSessionStartedTransactions() : unavailable;
             HealthCount institutionalTransactionsStuck = databaseUp ? countInstitutionalTransactionBlockers() : unavailable;
+            HealthCount institutionalTransactionsGasFundingRequired = databaseUp
+                ? countInstitutionalTransactionGasFundingIssues()
+                : unavailable;
             HealthCount contractEventsDeadLetter = databaseUp ? countContractEvents("status = 'DEAD_LETTER'") : unavailable;
             ReorgCounts reorgs = databaseUp ? countContractEventReorgs() : new ReorgCounts(unavailable, unavailable);
             HealthCount reservationConfirmationsPending = databaseUp
@@ -118,6 +121,12 @@ public class HealthController {
             putHealthCount(healthStatus, queueHealthErrors, "session_started_unknown", sessionStartedUnknown);
             putHealthCount(healthStatus, queueHealthErrors, "session_started_failed", sessionStartedFailed);
             putHealthCount(healthStatus, queueHealthErrors, "institutional_transactions_stuck", institutionalTransactionsStuck);
+            putHealthCount(
+                healthStatus,
+                queueHealthErrors,
+                "institutional_transactions_gas_funding_required",
+                institutionalTransactionsGasFundingRequired
+            );
             putHealthCount(healthStatus, queueHealthErrors, "contract_events_dead_letter", contractEventsDeadLetter);
             putHealthCount(healthStatus, queueHealthErrors, "contract_events_orphaned", reorgs.orphaned());
             putHealthCount(healthStatus, queueHealthErrors, "contract_events_reorg_pending", reorgs.pending());
@@ -312,11 +321,25 @@ public class HealthController {
         int threshold = boundedQueueThreshold();
         return countHealthRows(
             "SELECT COUNT(*) FROM institutional_transaction_outbox WHERE "
-                + "status = 'STUCK_UNKNOWN' OR (status IN ('RESERVED', 'PREPARED', 'RETRYABLE', 'SUBMITTED', 'REPLACEMENT_PENDING') "
-                + "AND updated_at < DATE_SUB(CURRENT_TIMESTAMP, INTERVAL "
-                + threshold + " SECOND))",
+                + institutionalTransactionBlockerPredicate(threshold),
             "28"
         );
+    }
+
+    private HealthCount countInstitutionalTransactionGasFundingIssues() {
+        int threshold = boundedQueueThreshold();
+        return countHealthRows(
+            "SELECT COUNT(*) FROM institutional_transaction_outbox WHERE ("
+                + institutionalTransactionBlockerPredicate(threshold)
+                + ") AND (LOWER(last_error) LIKE '%insufficient funds%' OR LOWER(last_error) LIKE '%not enough funds%') "
+                + "AND (LOWER(last_error) LIKE '%gas%' OR LOWER(last_error) LIKE '%fee%')",
+            "28"
+        );
+    }
+
+    private String institutionalTransactionBlockerPredicate(int threshold) {
+        return "status = 'STUCK_UNKNOWN' OR (status IN ('RESERVED', 'PREPARED', 'RETRYABLE', 'SUBMITTED', 'REPLACEMENT_PENDING') "
+            + "AND updated_at < DATE_SUB(CURRENT_TIMESTAMP, INTERVAL " + threshold + " SECOND))";
     }
 
     private HealthCount countContractEvents(String predicate) {

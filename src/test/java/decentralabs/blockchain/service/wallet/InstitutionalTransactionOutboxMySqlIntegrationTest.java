@@ -141,6 +141,28 @@ class InstitutionalTransactionOutboxMySqlIntegrationTest {
         assertThat(service.findRecoveryCandidates((BigInteger) null, WALLET_A, 10)).isEmpty();
     }
 
+    @Test
+    void stuckUnknownRetainsInsufficientGasAsTheLastObservedError() {
+        when(nonceReservationService.reserve(WALLET_A, SEPOLIA, BigInteger.valueOf(8)))
+            .thenReturn(BigInteger.valueOf(8));
+        var reserved = reserve(WALLET_A, SEPOLIA, BigInteger.valueOf(8), "insufficient-gas");
+        service.markSigned(reserved, "0xraw", "0xhash", BigInteger.valueOf(100));
+        var prepared = service.findByOperationKey(WALLET_A, SEPOLIA, "insufficient-gas").orElseThrow();
+        service.markRetryable(prepared, "insufficient funds for gas * price + value");
+        var retryable = service.findByOperationKey(WALLET_A, SEPOLIA, "insufficient-gas").orElseThrow();
+
+        service.markStuckUnknown(retryable, "Institutional transaction exceeded the retry budget; manual intervention required");
+
+        var stuck = service.findByOperationKey(WALLET_A, SEPOLIA, "insufficient-gas").orElseThrow();
+        String lastError = jdbc.queryForObject(
+            "SELECT last_error FROM institutional_transaction_outbox WHERE id = ?", String.class, stuck.id()
+        );
+        assertThat(stuck.status()).isEqualTo("STUCK_UNKNOWN");
+        assertThat(lastError)
+            .contains("exceeded the retry budget")
+            .contains("insufficient funds for gas * price + value");
+    }
+
     private InstitutionalTransactionOutboxService.Attempt reserve(
         String wallet,
         BigInteger chainId,
