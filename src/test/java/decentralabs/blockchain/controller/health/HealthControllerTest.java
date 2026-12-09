@@ -354,7 +354,8 @@ class HealthControllerTest {
         void onlyUnreconciledOrphansDegradeHealth() throws Exception {
             setupHealthyEnvironment();
             when(jdbcTemplate.queryForMap(contains("c.last_processed_block < j.block_number")))
-                .thenReturn(Map.of("orphaned", 2, "pending", 1), Map.of("orphaned", 2, "pending", 0));
+                .thenReturn(Map.of("orphaned", 2, "pending", 1))
+                .thenReturn(Map.of("orphaned", 2, "pending", 0));
 
             mockMvc.perform(get("/health"))
                 .andExpect(status().isServiceUnavailable())
