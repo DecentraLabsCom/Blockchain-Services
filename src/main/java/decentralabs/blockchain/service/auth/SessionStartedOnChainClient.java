@@ -5,6 +5,7 @@ import decentralabs.blockchain.service.wallet.PendingNonceFastRawTransactionMana
 import decentralabs.blockchain.service.wallet.WalletService;
 import java.io.IOException;
 import java.math.BigInteger;
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Locale;
 import lombok.RequiredArgsConstructor;
@@ -128,7 +129,7 @@ public class SessionStartedOnChainClient {
     /**
      * Runs the exact markSessionStarted call as an eth_call before allocating
      * a nonce and broadcasting. The contract performs the authoritative
-     * identity check, including gatewayId + sessionId + accessType.
+     * identity check against the gatewayId, sessionId and accessType hashes.
      */
     public void validateSessionStartedPreflight(SessionStartedOnChainSubmission submission) {
         validate(submission);
@@ -251,9 +252,9 @@ public class SessionStartedOnChainClient {
                 new Bytes32(toBytes32(submission.reservationKey())),
                 new Utf8String(nullToEmpty(submission.labId())),
                 new Bytes32(toBytes32(submission.pucHash())),
-                new Utf8String(nullToEmpty(submission.gatewayId())),
-                new Utf8String(nullToEmpty(submission.sessionId())),
-                new Utf8String(nullToEmpty(submission.accessType())),
+                new Bytes32(hashUtf8String(submission.gatewayId())),
+                new Bytes32(hashUtf8String(submission.sessionId())),
+                new Bytes32(hashUtf8String(submission.accessType())),
                 new Uint64(BigInteger.valueOf(submission.startedAt())),
                 new Bytes32(toBytes32(submission.nonce())),
                 new Bytes32(toBytes32(submission.credentialHash())),
@@ -294,9 +295,9 @@ public class SessionStartedOnChainClient {
                 new Bytes32(toBytes32(submission.reservationKey())),
                 new Utf8String(nullToEmpty(submission.labId())),
                 new Bytes32(toBytes32(submission.pucHash())),
-                new Utf8String(nullToEmpty(submission.gatewayId())),
-                new Utf8String(nullToEmpty(submission.sessionId())),
-                new Utf8String(nullToEmpty(submission.accessType())),
+                new Bytes32(hashUtf8String(submission.gatewayId())),
+                new Bytes32(hashUtf8String(submission.sessionId())),
+                new Bytes32(hashUtf8String(submission.accessType())),
                 new Uint64(BigInteger.valueOf(submission.startedAt())),
                 new Bytes32(toBytes32(submission.nonce())),
                 new Bytes32(toBytes32(submission.credentialHash())),
@@ -473,5 +474,9 @@ public class SessionStartedOnChainClient {
 
     private String nullToEmpty(String value) {
         return value == null ? "" : value;
+    }
+
+    private byte[] hashUtf8String(String value) {
+        return Hash.sha3(nullToEmpty(value).getBytes(StandardCharsets.UTF_8));
     }
 }
