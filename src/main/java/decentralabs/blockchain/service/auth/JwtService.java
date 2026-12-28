@@ -1,5 +1,6 @@
 package decentralabs.blockchain.service.auth;
 
+import decentralabs.blockchain.security.JwtParserFactory;
 import io.jsonwebtoken.Claims;
 import io.jsonwebtoken.JwtBuilder;
 import io.jsonwebtoken.Jwts;
@@ -187,7 +188,7 @@ public class JwtService {
     public boolean validateToken(String token) {
         try {
             PublicKey publicKey = keyService.getPublicKey();
-            Jwts.parser()
+            JwtParserFactory.withoutCompression()
                 .verifyWith(publicKey)
                 .requireIssuer(getIssuerUrl())
                 .build()
@@ -207,7 +208,7 @@ public class JwtService {
     public Map<String, Object> extractAllClaims(String token) {
         try {
             PublicKey publicKey = keyService.getPublicKey();
-            Claims claims = Jwts.parser()
+            Claims claims = JwtParserFactory.withoutCompression()
                 .verifyWith(publicKey)
                 .requireIssuer(getIssuerUrl())
                 .build()

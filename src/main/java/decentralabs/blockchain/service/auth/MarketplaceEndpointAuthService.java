@@ -2,10 +2,10 @@ package decentralabs.blockchain.service.auth;
 
 import decentralabs.blockchain.service.BackendUrlResolver;
 import decentralabs.blockchain.service.organization.ProviderConfigurationPersistenceService;
+import decentralabs.blockchain.security.JwtParserFactory;
 import io.jsonwebtoken.Claims;
 import io.jsonwebtoken.Jws;
 import io.jsonwebtoken.JwtParser;
-import io.jsonwebtoken.Jwts;
 import java.net.URI;
 import java.security.PublicKey;
 import java.time.Instant;
@@ -113,7 +113,7 @@ public class MarketplaceEndpointAuthService {
     }
 
     private Claims parseTokenWithKey(String token, PublicKey marketplacePublicKey, String expectedAudience) {
-        JwtParser parser = Jwts.parser()
+        JwtParser parser = JwtParserFactory.withoutCompression()
             .verifyWith(marketplacePublicKey)
             .requireIssuer(issuer)
             .requireAudience(expectedAudience)

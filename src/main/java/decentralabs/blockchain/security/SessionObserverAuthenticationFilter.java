@@ -3,7 +3,6 @@ package decentralabs.blockchain.security;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.jsonwebtoken.Claims;
-import io.jsonwebtoken.Jwts;
 import io.jsonwebtoken.security.Keys;
 import jakarta.annotation.Nonnull;
 import jakarta.servlet.FilterChain;
@@ -74,7 +73,7 @@ public class SessionObserverAuthenticationFilter extends OncePerRequestFilter {
                 throw new IllegalArgumentException("Unknown session observer gateway");
             }
             SecretKey key = Keys.hmacShaKeyFor(Base64.getUrlDecoder().decode(encodedSecret));
-            Claims claims = Jwts.parser()
+            Claims claims = JwtParserFactory.withoutCompression()
                 .verifyWith(key)
                 .requireIssuer(gatewayId)
                 .requireSubject(gatewayId)
