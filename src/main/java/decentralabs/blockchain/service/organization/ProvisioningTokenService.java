@@ -4,10 +4,10 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import decentralabs.blockchain.dto.provider.ConsumerProvisioningTokenPayload;
 import decentralabs.blockchain.dto.provider.ProvisioningTokenPayload;
+import decentralabs.blockchain.security.JwtParserFactory;
 import io.jsonwebtoken.ExpiredJwtException;
 import io.jsonwebtoken.Claims;
 import io.jsonwebtoken.JwtParser;
-import io.jsonwebtoken.Jwts;
 import io.jsonwebtoken.io.Decoders;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -94,7 +94,7 @@ public class ProvisioningTokenService {
             String kid = headerNode.path("kid").asText(null);
             PublicKey publicKey = selectRsaPublicKey(jwkSet, kid);
 
-            JwtParser parser = Jwts.parser()
+            JwtParser parser = JwtParserFactory.withoutCompression()
                 .verifyWith(publicKey)
                 .requireIssuer(marketplaceBaseUrl)
                 .requireAudience(expectedAudience)
@@ -152,7 +152,7 @@ public class ProvisioningTokenService {
             String kid = headerNode.path("kid").asText(null);
             PublicKey publicKey = selectRsaPublicKey(jwkSet, kid);
 
-            JwtParser parser = Jwts.parser()
+            JwtParser parser = JwtParserFactory.withoutCompression()
                 .verifyWith(publicKey)
                 .requireIssuer(marketplaceBaseUrl)
                 .requireAudience(expectedAudience)

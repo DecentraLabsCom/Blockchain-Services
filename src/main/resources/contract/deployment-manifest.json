@@ -4,7 +4,7 @@
   "network": "sepolia",
   "chainId": 11155111,
   "abiVersion": "credit-ledger-v1",
-  "abiSha256": "7c4cd1c211c969cfad69e5c1b1cbe65a877bd5968bf53de0dbce5145ef1e8649",
+  "abiSha256": "b9ddc1081a9d198f312b58d1df80b5144b5a91e4d152c8c2a9bbbc02abf3a490",
   "selectorManifestSha256": "64dcc3696fcd29a6d80b2651ff57ff27c5e93bf4516eb3f49ff06d34d1bc2027",
   "diamondAddress": "0x1170d2D322Ff2cCeb20e6E79D2b3D2dfABFe6372",
   "expectedOwner": "0x183F062B6A8C39B9A9e71898741ACf8f25E11561",
